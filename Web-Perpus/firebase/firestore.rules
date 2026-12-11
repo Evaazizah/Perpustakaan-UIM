@@ -1,0 +1,344 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // HELPER FUNCTIONS
+    // ==========================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function getUserData() {
+      return get(
+        /databases/$(database)/documents/users/$(request.auth.uid)
+      ).data;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        getUserData().role == 'admin' ||
+        getUserData().role == 'librarian'
+      );
+    }
+
+    function isVerifiedMember() {
+      return isAuthenticated() && (
+        getUserData().role == 'admin' ||
+        getUserData().role == 'librarian' ||
+        (
+          getUserData().role in [
+            'member',
+            'user',
+            'mahasiswa',
+            'dosen'
+          ] &&
+          getUserData().status_verifikasi == 'verified'
+        )
+      );
+    }
+
+
+    // ==========================================
+    // 1. USERS
+    // Profil pengguna dan keanggotaan
+    // ==========================================
+
+    match /users/{userId} {
+
+      // Pengguna yang login dapat membaca profil
+      allow read: if isAuthenticated();
+
+      // Registrasi mandiri
+      // Pengguna tidak boleh membuat role admin/librarian
+      allow create: if isOwner(userId) &&
+        (
+          !request.resource.data.keys().hasAny(['role']) ||
+          request.resource.data.role in [
+            'member',
+            'user',
+            'mahasiswa',
+            'dosen'
+          ]
+        );
+
+      // Admin dapat mengelola profil
+      // Pengguna hanya dapat mengubah data non-sensitif miliknya
+      allow update: if isAdmin() ||
+        (
+          isOwner(userId) &&
+          !request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasAny([
+              'role',
+              'status_verifikasi'
+            ])
+        );
+
+      // Penghapusan hanya oleh Admin
+      allow delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 2. BOOKS
+    // Katalog bibliografi
+    // ==========================================
+
+    match /books/{bookId} {
+
+      // Publik dapat membaca katalog
+      allow read: if true;
+
+      // Admin dan Pustakawan dapat mengelola buku
+      allow create, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 3. RATINGS
+    // Penilaian buku untuk Collaborative Filtering
+    // ==========================================
+
+    match /ratings/{ratingId} {
+
+      // Publik dapat membaca rating
+      allow read: if true;
+
+      // Anggota terverifikasi dapat memberikan rating
+      // id_user harus sesuai dengan UID pengguna
+      allow create: if isVerifiedMember() &&
+        request.resource.data.id_user == request.auth.uid;
+
+      // Pengguna hanya dapat mengubah rating miliknya
+      allow update: if isVerifiedMember() &&
+        resource.data.id_user == request.auth.uid &&
+        request.resource.data.id_user == request.auth.uid;
+
+      // Admin dapat menghapus semua rating
+      // Pengguna dapat menghapus rating miliknya
+      allow delete: if isAdmin() ||
+        (
+          isAuthenticated() &&
+          resource.data.id_user == request.auth.uid
+        );
+    }
+
+
+    // ==========================================
+    // 4. LOANS
+    // Transaksi peminjaman dan pengembalian
+    // ==========================================
+
+    match /loans/{loanId} {
+
+      // Admin dapat melihat seluruh transaksi
+      // Pengguna hanya dapat melihat pinjaman sendiri
+      allow read: if isAdmin() ||
+        (
+          isAuthenticated() &&
+          resource.data.uid == request.auth.uid
+        );
+
+      // Transaksi dikelola Admin/Pustakawan
+      allow create, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 5A. VISITOR LOGS
+    // Catatan kunjungan
+    // ==========================================
+
+    match /visitor_logs/{logId} {
+
+      // Pengunjung dapat membuat catatan kunjungan
+      allow create: if true;
+
+      // Hanya Admin dapat membaca log
+      allow read: if isAdmin();
+
+      // Log tidak dapat diubah atau dihapus
+      allow update, delete: if false;
+    }
+
+
+    // ==========================================
+    // 5B. VISITOR STATS
+    // Statistik pengunjung
+    // ==========================================
+
+    match /visitor_stats/{statId} {
+
+      // Statistik dapat dibaca publik
+      allow read: if true;
+
+      // Perubahan statistik hanya oleh Admin
+      allow create, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 6. DATA STAGING
+    // Area pementasan OCR dan Crawling
+    // ==========================================
+
+    match /data_staging/{stagingId} {
+
+      // Admin dapat membaca data staging
+      allow read: if isAdmin();
+
+      // Data yang dibuat publik harus berstatus pending
+      allow create: if
+        request.resource.data.status == 'pending';
+
+      // Pengelolaan staging hanya oleh Admin
+      allow update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 7. ACADEMIC JOURNALS
+    // Jurnal, artikel, prosiding, repositori
+    // ==========================================
+
+    match /academic_journals/{journalId} {
+
+      // Publik hanya membaca publikasi yang telah diterbitkan
+      // Admin dapat membaca semua publikasi
+      // Pemilik dapat membaca dokumen miliknya
+      allow read: if
+        resource.data.status == 'published' ||
+        isAdmin() ||
+        (
+          isAuthenticated() &&
+          resource.data.uploader_uid == request.auth.uid
+        );
+
+      // Admin dapat membuat publikasi
+      // Anggota terverifikasi hanya dapat mengajukan pending
+      allow create: if isAdmin() ||
+        (
+          isVerifiedMember() &&
+          request.resource.data.uploader_uid == request.auth.uid &&
+          request.resource.data.status == 'pending'
+        );
+
+      // Admin dapat mengelola publikasi
+      // Pemilik hanya dapat mengedit draf yang belum terbit
+      allow update: if isAdmin() ||
+        (
+          isVerifiedMember() &&
+          resource.data.uploader_uid == request.auth.uid &&
+          resource.data.status != 'published' &&
+          request.resource.data.uploader_uid ==
+            resource.data.uploader_uid &&
+          !request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasAny([
+              'status',
+              'published_at',
+              'is_uim_owned',
+              'ownership_status',
+              'catatan_pustakawan'
+            ])
+        );
+
+      // Admin dapat menghapus seluruh publikasi
+      // Pemilik hanya dapat menghapus draf
+      allow delete: if isAdmin() ||
+        (
+          isVerifiedMember() &&
+          resource.data.uploader_uid == request.auth.uid &&
+          resource.data.status != 'published'
+        );
+    }
+
+
+    // ==========================================
+    // 8. NEWS
+    // Warta dan berita perpustakaan
+    // ==========================================
+
+    match /news/{newsId} {
+
+      // Publik dapat membaca berita
+      allow read: if true;
+
+      // Pengelolaan berita hanya oleh Admin
+      allow create, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 9. NOTIFICATIONS
+    // Pengumuman dan notifikasi
+    // ==========================================
+
+    match /notifications/{notifId} {
+
+      // Publikasi target all dapat dibaca semua pengguna
+      // Admin dapat membaca semua notifikasi
+      // Mahasiswa/dosen dapat membaca notifikasi yang sesuai
+      allow read: if
+        resource.data.targetRole == 'all' ||
+        isAdmin() ||
+        (
+          isAuthenticated() &&
+          resource.data.targetRole in [
+            'mahasiswa',
+            'dosen'
+          ]
+        );
+
+      // Pembuatan notifikasi hanya oleh Admin
+      allow create: if isAdmin();
+
+      // Pengelolaan notifikasi hanya oleh Admin
+      allow update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 10. FEEDBACKS
+    // Kotak saran dan komentar
+    // ==========================================
+
+    match /feedbacks/{feedbackId} {
+
+      // Publik dapat membaca feedback
+      allow read: if true;
+
+      // Publik dapat mengirim pesan yang tidak kosong
+      allow create: if
+        request.resource.data.pesan is string &&
+        request.resource.data.pesan.size() > 0;
+
+      // Admin dapat mengelola feedback
+      allow update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 11. LIBRARY STAFF
+    // Daftar staf perpustakaan
+    // ==========================================
+
+    match /library_staff/{staffId} {
+
+      // Publik dapat membaca daftar staf
+      allow read: if true;
+
+      // Pengelolaan staf hanya oleh Admin
+      allow create, update, delete: if isAdmin();
+    }
+
+  }
+}
