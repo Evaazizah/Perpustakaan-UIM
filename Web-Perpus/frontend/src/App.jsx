@@ -17,6 +17,7 @@ import VisitorCounterWidget from './components/VisitorCounterWidget';
 import { recordPageView } from './lib/visitorService';
 import { subscribeAuthState, logoutUser, isAdminOrLibrarian } from './lib/authService';
 import { initOfflineQueueAutoSync } from './lib/offlineQueueService';
+import { COLLECTION_TYPES, normalizeCollectionRecord } from './lib/collectionService';
 import { ShieldCheck, Sparkles, BookOpen, ExternalLink } from 'lucide-react';
 
 function MainApp() {
@@ -29,6 +30,9 @@ function MainApp() {
   const [profileInitialTab, setProfileInitialTab] = useState('karya');
   const [activeTab, setActiveTab] = useState('beranda');
   const [searchQuery, setSearchQuery] = useState('');
+  const [focusedPublicCollection, setFocusedPublicCollection] = useState(null);
+  const [publicDetailResetSignal, setPublicDetailResetSignal] = useState(0);
+  const [adminReturnState, setAdminReturnState] = useState({ navTab: 'Beranda', biblioSubTab: 'daftar' });
   const { currentLang } = useLanguage();
 
   const handleOpenProfile = (tab = 'karya') => {
@@ -90,13 +94,43 @@ function MainApp() {
     setIsAuthOpen(true);
   };
 
+  const handleOpenCollectionPage = (record, sourceSubTab = 'daftar') => {
+    const normalized = normalizeCollectionRecord(record || {});
+    setAdminReturnState({
+      navTab: 'Bibliografi',
+      biblioSubTab: sourceSubTab || 'daftar'
+    });
+    setFocusedPublicCollection({
+      item: normalized,
+      nonce: Date.now()
+    });
+    if (normalized.jenis_karya === COLLECTION_TYPES.JURNAL) {
+      setCurrentView('jurnal');
+    } else if (normalized.jenis_karya === COLLECTION_TYPES.ARTIKEL) {
+      setCurrentView('artikel');
+    } else if (normalized.jenis_karya === COLLECTION_TYPES.SKRIPSI) {
+      setCurrentView('repository');
+    } else {
+      setCurrentView('public');
+      setActiveTab('katalog');
+      setSearchQuery(normalized.judul || '');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   // ================= JIKA TAMPILAN ADMIN AKTIF =================
   if (isAdminOrLibrarian(currentUser) && currentView === 'admin') {
     return (
       <AdminDashboard
         currentUser={currentUser}
         onLogout={handleLogout}
-        onSwitchToPublic={() => setCurrentView('public')}
+        onSwitchToPublic={() => {
+          setFocusedPublicCollection(null);
+          setCurrentView('public');
+        }}
+        onOpenCollectionPage={handleOpenCollectionPage}
+        initialNavTab={adminReturnState.navTab}
+        initialBiblioSubTab={adminReturnState.biblioSubTab}
       />
     );
   }
@@ -133,6 +167,8 @@ function MainApp() {
       {/* 2. Brand Header: Logo UIM & Slogan "Literasi untuk Masa Depan" */}
       <BrandHeader
         onGoHome={() => {
+          setFocusedPublicCollection(null);
+          setPublicDetailResetSignal((n) => n + 1);
           setActiveTab('beranda');
           setCurrentView('public');
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -145,9 +181,15 @@ function MainApp() {
         onOpenAuth={() => openAuthWithMode('login')}
         onLogout={handleLogout}
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={(next) => {
+          setFocusedPublicCollection(null);
+          setPublicDetailResetSignal((n) => n + 1);
+          setActiveTab(next);
+        }}
         currentView={currentView}
         onNavigateView={(view, nextTab) => {
+          setFocusedPublicCollection(null);
+          setPublicDetailResetSignal((n) => n + 1);
           setCurrentView(view);
           if (view === 'public') {
             setActiveTab(nextTab || 'beranda');
@@ -172,10 +214,20 @@ function MainApp() {
             }}
             onLogout={handleLogout}
             onSelectBook={(book) => {
-              setCurrentView('public');
-              setActiveTab('katalog');
-              setSearchQuery(book.judul);
-              window.scrollTo({ top: 500, behavior: 'smooth' });
+              const norm = normalizeCollectionRecord(book || {});
+              setFocusedPublicCollection({ item: norm, nonce: Date.now() });
+              if (norm.jenis_karya === COLLECTION_TYPES.JURNAL) {
+                setCurrentView('jurnal');
+              } else if (norm.jenis_karya === COLLECTION_TYPES.ARTIKEL) {
+                setCurrentView('artikel');
+              } else if (norm.jenis_karya === COLLECTION_TYPES.SKRIPSI) {
+                setCurrentView('repository');
+              } else {
+                setCurrentView('public');
+                setActiveTab('katalog');
+                setSearchQuery('');
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
         ) : currentView === 'news' ? (
@@ -201,6 +253,7 @@ function MainApp() {
                 ? 'artikel'
                 : 'jurnal'
             }
+            initialSelectedItem={focusedPublicCollection}
             pageBadge={
               currentView === 'repository'
                 ? 'Repository Tugas Akhir UIM'
@@ -234,6 +287,8 @@ function MainApp() {
               }
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            initialSelectedCollection={focusedPublicCollection}
+            resetDetailSignal={publicDetailResetSignal}
           />
         ) : (
           <Home
@@ -253,6 +308,8 @@ function MainApp() {
               }
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            initialSelectedCollection={focusedPublicCollection}
+            resetDetailSignal={publicDetailResetSignal}
           />
         )}
       </main>

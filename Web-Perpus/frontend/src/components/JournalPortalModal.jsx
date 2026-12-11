@@ -18,6 +18,7 @@ import {
   sanitizeCoverUrl
 } from '../lib/collectionService';
 import { MetadataLookupPanel, CoverUploadField } from './MetadataLookupPanel';
+import CollectionDetailPage from './CollectionDetailPage';
 import {
   X,
   FileText,
@@ -70,6 +71,7 @@ export default function JournalPortalModal({
   currentUser,
   onOpenAuth,
   initialFilter = 'all',
+  initialSelectedItem = null,
   pageBadge = 'SLiMS 9 Terbitan Ilmiah',
   pageTitle = 'Portal Jurnal & Karya Ilmiah Sivitas UIM',
   pageSubtitle = 'Katalog Terbitan Ilmiah, Artikel Skripsi Mahasiswa & Luaran Riset Dosen Universitas Islam Madura'
@@ -149,6 +151,14 @@ export default function JournalPortalModal({
     }
   }, [isOpen, isPage, initialFilter]);
 
+  // Buka otomatis detail karya ilmiah ketika diarahkan dari halaman Admin
+  useEffect(() => {
+    if ((isOpen || isPage) && initialSelectedItem?.item) {
+      setActiveTab('katalog');
+      setSelectedJournal(initialSelectedItem.item);
+    }
+  }, [isOpen, isPage, initialSelectedItem]);
+
   if (!isOpen && !isPage) return null;
 
   const isAdmin = currentUser?.role === 'admin';
@@ -162,7 +172,11 @@ export default function JournalPortalModal({
       : classifyCollectionMetadata(item).jenis_karya;
 
   const isFocusedSinglePage = Boolean(isPage && initialFilter && initialFilter !== 'all');
-  const publishedJournals = journals.filter((j) => (j.status || 'published') === 'published');
+  const publishedJournals = journals.filter(
+    (j) =>
+      (j.status || 'published') === 'published' &&
+      (isAdmin || !(j.sembunyikan_opac === 'sembunyikan' || j.isHiddenInOpac === true))
+  );
   const scopedPublished = isFocusedSinglePage
     ? publishedJournals.filter((j) => getItemJenis(j) === initialFilter)
     : publishedJournals;
@@ -619,6 +633,19 @@ export default function JournalPortalModal({
           }
         >
 
+          {isPage && selectedJournal ? (
+            <CollectionDetailPage
+              item={selectedJournal}
+              mode={currentUser ? 'member' : 'guest'}
+              currentUser={currentUser}
+              onBack={() => setSelectedJournal(null)}
+              backLabel={`Kembali ke ${pageTitle}`}
+              onOpenAuth={onOpenAuth}
+              relatedItems={scopedPublished.filter((j) => String(j.id) !== String(selectedJournal.id)).slice(0, 4)}
+              onSelectRelated={(rel) => handleOpenDetail(rel)}
+            />
+          ) : (
+          <>
           {/* ================= 1. TAB KATALOG JURNAL ================= */}
           {activeTab === 'katalog' && (
             <div className="space-y-4">
@@ -1634,10 +1661,12 @@ export default function JournalPortalModal({
             </div>
           )}
 
+          </>
+          )}
         </div>
 
-        {/* ================= MODAL DETAIL / PREVIEW KARYA ILMIAH ================= */}
-        {selectedJournal && (() => {
+        {/* ================= MODAL DETAIL / PREVIEW KARYA ILMIAH (HANYA MODE MODAL) ================= */}
+        {!isPage && selectedJournal && (() => {
           const detailJenis = getItemJenis(selectedJournal);
           const detailCaps = getCollectionActionCapabilities(selectedJournal, { currentUser });
           const instName =

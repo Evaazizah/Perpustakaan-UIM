@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Star,
   BookmarkPlus,
@@ -111,16 +111,42 @@ export default function BookCard({
   currentUser = null,
   activeLoans = [],
   systemConfig = {},
-  onOpenAuth
+  onOpenAuth,
+  autoOpenNonce = null,
+  headless = false,
+  onCloseModal,
+  onOpenPage
 }) {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [hoverRating, setHoverRating] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
 
+  const openDetailView = () => {
+    if (onOpenPage) {
+      onOpenPage(book);
+      return;
+    }
+    setIsModalOpen(true);
+  };
+
+  useEffect(() => {
+    if (autoOpenNonce) {
+      setIsModalOpen(true);
+    }
+  }, [autoOpenNonce]);
+
+  const closeDetailModal = () => {
+    setIsModalOpen(false);
+    if (onCloseModal) onCloseModal();
+  };
+
   const karyaType = getKaryaType(book);
   const theme = KARYA_THEME[karyaType] || KARYA_THEME.perlu_verifikasi;
   const TypeIcon = theme.icon;
   const validCoverUrl = sanitizeCoverUrl(book?.cover_url);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [validCoverUrl]);
   const realCover = Boolean(validCoverUrl) && !imgFailed;
 
   const actions = getCollectionActionCapabilities(book, {
@@ -172,6 +198,7 @@ export default function BookCard({
 
   return (
     <>
+      {!headless && (
       <div
         className={`group bg-white rounded-xl overflow-hidden flex flex-col transition-all duration-300 hover:shadow-lg hover:-translate-y-1 border relative ${
           isRecommendation
@@ -188,7 +215,7 @@ export default function BookCard({
         {/* Cover / Academic Card Container */}
         <div
           className="relative aspect-[3/4] w-full overflow-hidden bg-slate-900 cursor-pointer select-none"
-          onClick={() => setIsModalOpen(true)}
+          onClick={openDetailView}
         >
           {realCover ? (
             <>
@@ -300,7 +327,7 @@ export default function BookCard({
             </div>
 
             <h3
-              onClick={() => setIsModalOpen(true)}
+              onClick={openDetailView}
               className="font-extrabold text-slate-900 text-sm leading-snug line-clamp-2 cursor-pointer group-hover:text-[#047857] transition-colors"
               title={book.judul}
             >
@@ -415,7 +442,7 @@ export default function BookCard({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(true)}
+                  onClick={openDetailView}
                   className="flex-1 py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 transition-all cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" />
@@ -441,6 +468,7 @@ export default function BookCard({
           </div>
         </div>
       </div>
+      )}
 
       {/* ================= MODAL DETAIL KOLEKSI ADAPTIF SESUAI JENIS ================= */}
       {isModalOpen && (
@@ -450,7 +478,12 @@ export default function BookCard({
             <div className="md:w-5/12 bg-slate-900 relative min-h-[220px] md:min-h-full flex items-center justify-center">
               {realCover ? (
                 <>
-                  <img src={validCoverUrl} alt={book.judul} className="w-full h-full object-cover" />
+                  <img
+                    src={validCoverUrl}
+                    alt={book.judul}
+                    onError={() => setImgFailed(true)}
+                    className="w-full h-full object-cover"
+                  />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent md:hidden" />
                 </>
               ) : (
@@ -514,7 +547,7 @@ export default function BookCard({
                     </h3>
                   </div>
                   <button
-                    onClick={() => setIsModalOpen(false)}
+                    onClick={closeDetailModal}
                     className="p-1.5 text-slate-400 hover:text-slate-700 rounded-full hover:bg-slate-100 shrink-0"
                   >
                     <X className="w-5 h-5" />
@@ -729,7 +762,7 @@ export default function BookCard({
 
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(false)}
+                  onClick={closeDetailModal}
                   className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors"
                 >
                   Tutup

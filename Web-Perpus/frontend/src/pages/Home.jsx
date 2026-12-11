@@ -27,6 +27,7 @@ import HeroBanner from '../components/HeroBanner';
 import QuickAccessRow from '../components/QuickAccessRow';
 import ThreeCardsHub from '../components/ThreeCardsHub';
 import BookCard from '../components/BookCard';
+import CollectionDetailPage from '../components/CollectionDetailPage';
 import StudentCardModal from '../components/StudentCardModal';
 import AdminQuickAddModal from '../components/AdminQuickAddModal';
 import VisitorCounterWidget from '../components/VisitorCounterWidget';
@@ -82,7 +83,9 @@ export default function Home({
   onSwitchToAdmin,
   onOpenAdminVerification,
   onOpenProfile,
-  onNavigateView
+  onNavigateView,
+  initialSelectedCollection = null,
+  resetDetailSignal = 0
 }) {
   const [books, setBooks] = useState(getStoredBooks());
   const [academicWorks, setAcademicWorks] = useState(getStoredJournals());
@@ -96,6 +99,7 @@ export default function Home({
   const [catalogTab, setCatalogTab] = useState('popular'); // 'popular' | 'newest' | 'all'
   const [loading, setLoading] = useState(false);
   const [toastMsg, setToastMsg] = useState(null);
+  const [focusedBookModal, setFocusedBookModal] = useState(null);
   const { t } = useLanguage();
 
   // Modals
@@ -124,6 +128,31 @@ export default function Home({
       setSelectedType('semua');
     }
   }, [activeTab]);
+
+  // Buka langsung detail buku saat diarahkan dari daftar Admin
+  useEffect(() => {
+    if (!initialSelectedCollection?.item) return;
+    const targetItem = initialSelectedCollection.item;
+    const jenis = targetItem.jenis_karya || classifyCollectionMetadata(targetItem).jenis_karya;
+    setSelectedCategory('Semua');
+    setSelectedYear('Semua');
+    setCatalogTab('all');
+    if (jenis && jenis !== COLLECTION_TYPES.PERLU_VERIFIKASI) {
+      setSelectedType(jenis);
+    } else {
+      setSelectedType('semua');
+    }
+    setFocusedBookModal({
+      item: targetItem,
+      nonce: initialSelectedCollection.nonce || Date.now()
+    });
+  }, [initialSelectedCollection]);
+
+  useEffect(() => {
+    if (resetDetailSignal > 0) {
+      setFocusedBookModal(null);
+    }
+  }, [resetDetailSignal]);
 
   useEffect(() => {
     // a. Listener katalog buku
@@ -230,18 +259,22 @@ export default function Home({
 
   // Katalog Terpadu Bebas Duplikasi: Books + Academic Works (Jurnal, Artikel & Prosiding, Skripsi)
   const allCollections = useMemo(() => {
-    const normalizedBooks = books.map((b, idx) =>
-      normalizeCollectionRecord(b, { activeLoans, index: idx })
-    );
+    const isVisibleInOpac = (item) =>
+      !(item?.sembunyikan_opac === 'sembunyikan' || item?.isHiddenInOpac === true);
+    const normalizedBooks = books
+      .filter(isVisibleInOpac)
+      .map((b, idx) => normalizeCollectionRecord(b, { activeLoans, index: idx }));
     const dedupIndex = buildDeduplicationIndex(normalizedBooks);
     const seenIds = new Set(normalizedBooks.map((b) => String(b.id)));
     const combined = [...normalizedBooks];
 
     academicWorks.forEach((w, idx) => {
       if ((w.status || 'published') !== 'published') return;
+      if (!isVisibleInOpac(w)) return;
       const idStr = String(w.id || '');
       if (seenIds.has(idStr)) return;
       const normWork = normalizeCollectionRecord(w, { activeLoans, index: idx });
+      if (!isVisibleInOpac(normWork)) return;
       if (findDuplicateMatch(normWork, dedupIndex)) return;
       seenIds.add(idStr);
       combined.push(normWork);
@@ -522,8 +555,10 @@ export default function Home({
         ratingCounts[id] = (ratingCounts[id] || 0) + 1;
       });
       list.sort((a, b) => {
-        const scoreA = (ratingCounts[String(a.id)] || 0) * 10 + (a.is_uim_owned ? 5 : 0) + (a.isPromoted ? 3 : 0);
-        const scoreB = (ratingCounts[String(b.id)] || 0) * 10 + (b.is_uim_owned ? 5 : 0) + (b.isPromoted ? 3 : 0);
+        const promA = a.promosikan_beranda === 'promosikan' || (a.isPromoted && a.promosikan_beranda !== 'jangan') ? 5 : 0;
+        const promB = b.promosikan_beranda === 'promosikan' || (b.isPromoted && b.promosikan_beranda !== 'jangan') ? 5 : 0;
+        const scoreA = (ratingCounts[String(a.id)] || 0) * 10 + (a.is_uim_owned ? 5 : 0) + promA;
+        const scoreB = (ratingCounts[String(b.id)] || 0) * 10 + (b.is_uim_owned ? 5 : 0) + promB;
         return scoreB - scoreA;
       });
     }
@@ -541,6 +576,36 @@ export default function Home({
         </div>
       )}
 
+      {focusedBookModal?.item ? (
+        <CollectionDetailPage
+          item={focusedBookModal.item}
+          mode={currentUser ? 'member' : 'guest'}
+          currentUser={currentUser}
+          activeLoans={activeLoans}
+          userRating={userRatingsMap[focusedBookModal.item.id]}
+          isBorrowed={borrowedIds.has(String(focusedBookModal.item.id))}
+          isBookmarked={bookmarkedIds.has(String(focusedBookModal.item.id))}
+          onRateBook={handleRateBook}
+          onBorrowBook={handleBorrowBook}
+          onToggleBookmark={handleToggleBookmark}
+          onOpenAuth={onOpenAuth}
+          onBack={() => setFocusedBookModal(null)}
+          backLabel={activeTab === 'katalog' ? 'Kembali ke Katalog' : 'Kembali ke Beranda'}
+          relatedItems={allCollections
+            .filter(
+              (c) =>
+                String(c.id) !== String(focusedBookModal.item.id) &&
+                (c.jenis_karya === focusedBookModal.item.jenis_karya ||
+                  c.kategori === focusedBookModal.item.kategori)
+            )
+            .slice(0, 4)}
+          onSelectRelated={(rel) => {
+            setFocusedBookModal({ item: rel, nonce: Date.now() });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      ) : (
+      <>
       {/* Jika tab aktif adalah katalog penuh, tampilkan Header Ruang Katalog Khusus */}
       {activeTab === 'katalog' ? (
         <div className="bg-gradient-to-r from-[#047857] via-[#064e3b] to-[#022c22] text-white py-8 sm:py-10 px-4 sm:px-8 shadow-md border-b border-emerald-900">
@@ -644,8 +709,7 @@ export default function Home({
           <ThreeCardsHub
             recommendations={recommendations}
             onSelectBook={(bk) => {
-              setSearchQuery(bk.judul);
-              if (setActiveTab) setActiveTab('katalog');
+              setFocusedBookModal({ item: bk, nonce: Date.now() });
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onOpenScheduleModal={() => setServiceModal('informasi')}
@@ -1067,21 +1131,25 @@ export default function Home({
                   ? filteredBooks.slice(0, visibleCount)
                   : filteredBooks.slice(0, 8)
                 ).map((book) => (
-                  <BookCard
-                    key={book.id}
-                    book={book}
-                    userRating={userRatingsMap[book.id]}
-                    onRateBook={handleRateBook}
-                    onBorrowBook={handleBorrowBook}
-                    isBorrowed={borrowedIds.has(String(book.id))}
-                    isAdmin={currentUser?.role === 'admin' || currentUser?.role === 'librarian'}
-                    onDeleteBook={handleDeleteBook}
-                    isBookmarked={bookmarkedIds.has(String(book.id))}
-                    onToggleBookmark={handleToggleBookmark}
-                    currentUser={currentUser}
-                    activeLoans={activeLoans}
-                    onOpenAuth={onOpenAuth}
-                  />
+                    <BookCard
+                      key={book.id}
+                      book={book}
+                      userRating={userRatingsMap[book.id]}
+                      onRateBook={handleRateBook}
+                      onBorrowBook={handleBorrowBook}
+                      isBorrowed={borrowedIds.has(String(book.id))}
+                      isAdmin={currentUser?.role === 'admin' || currentUser?.role === 'librarian'}
+                      onDeleteBook={handleDeleteBook}
+                      isBookmarked={bookmarkedIds.has(String(book.id))}
+                      onToggleBookmark={handleToggleBookmark}
+                      currentUser={currentUser}
+                      activeLoans={activeLoans}
+                      onOpenAuth={onOpenAuth}
+                      onOpenPage={(bk) => {
+                        setFocusedBookModal({ item: bk, nonce: Date.now() });
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    />
                 ))}
               </div>
 
@@ -1204,6 +1272,8 @@ export default function Home({
         </section>
 
       </div>
+      </>
+      )}
 
       {/* MODAL KARTU DIGITAL MAHASISWA */}
       <StudentCardModal

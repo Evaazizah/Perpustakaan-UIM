@@ -10,6 +10,8 @@
  * 5. Validasi cover agar tidak memakai gambar stok generik yang tidak relevan.
  */
 
+import { normalizeBibliographySchemaFields } from './bibliographySchema';
+
 export const COLLECTION_TYPES = {
   BUKU: 'buku',
   JURNAL: 'jurnal',
@@ -613,8 +615,8 @@ export function extractAuthors(raw = {}) {
   const penulisUtama = normalizeText(raw.penulis_utama, '') || names[0] || '';
   const rekanPenulis =
     normalizeText(raw.rekan_penulis, '') ||
-    (names.length > 1 ? names.slice(1).join(', ') : '');
-  const penulis = names.length > 0 ? names.join(', ') : penulisUtama || 'Anonim';
+    (names.length > 1 ? names.slice(1).join('; ') : '');
+  const penulis = names.length > 0 ? names.join('; ') : penulisUtama || 'Anonim';
 
   return {
     authors: names.length > 0 ? names : penulisUtama ? [penulisUtama] : [],
@@ -1051,6 +1053,13 @@ export function resolveOwnershipAndAvailability(raw = {}, activeLoans = []) {
     const isCrawledUtm = idStr.startsWith('utm-') || idStr.startsWith('crawled-');
     const isExplicitExternalIndexer = /^(openalex|crossref|doaj|scopus|garuda|sinta|semantic scholar)$/i.test(sourceName);
     const hasUimPrimaryUniv = UIM_INSTITUTION_REGEX.test(rawUniv) && !OTHER_UNIV_REGEX.test(rawUniv);
+    const hasLocalInventorySignals = Boolean(
+      raw.status_verifikasi === 'tervalidasi_pustakawan' ||
+      raw.sumber_input === 'ocr_upload_fusion' ||
+      raw.kode_eksemplar ||
+      raw.kode_inventaris ||
+      (raw.sumber_perolehan && Number(raw.jumlah_eksemplar ?? raw.salin) > 0)
+    );
     const isSlimsOrLocalUim =
       idStr.startsWith('uim-') ||
       /slims.*uim|repositori uim|uim press|perpustakaan uim/i.test(`${sourceName} ${raw.penerbit || ''} ${raw.lokasi_rak || ''}`);
@@ -1061,6 +1070,8 @@ export function resolveOwnershipAndAvailability(raw = {}, activeLoans = []) {
       isUimOwned = true;
     } else if (isExplicitExternalIndexer || (rawUniv && OTHER_UNIV_REGEX.test(rawUniv))) {
       isUimOwned = false;
+    } else if (hasLocalInventorySignals) {
+      isUimOwned = true;
     } else if (/input manual|karya sivitas|admin/i.test(sourceName) && !rawUniv) {
       isUimOwned = true;
     } else {
@@ -1086,7 +1097,7 @@ export function resolveOwnershipAndAvailability(raw = {}, activeLoans = []) {
     }
   }
 
-  const rawCopies = Number(raw.total_eksemplar ?? raw.salin);
+  const rawCopies = Number(raw.total_eksemplar ?? raw.jumlah_eksemplar ?? raw.salin);
   const hasPhysicalHint =
     isUimOwned &&
     jenis === COLLECTION_TYPES.BUKU &&
@@ -1427,24 +1438,40 @@ export function normalizeCollectionRecord(raw = {}, { activeLoans = [], index = 
     compactBase.external_id = String(rawIdCandidate);
   }
 
+  const cleanIsbnVal = cleanIsbn(isbnCandidate);
+  const cleanIssnVal = cleanIsbn(issnCandidate);
+  const biblioSchema = normalizeBibliographySchemaFields(raw, {
+    jenis_karya: classification.jenis_karya,
+    isbn: cleanIsbnVal,
+    issn: cleanIssnVal,
+    publisher,
+    synopsis,
+    category,
+    yearVal: yearVal || new Date().getFullYear(),
+    isUimOwned: ownership.is_uim_owned,
+    totalCopies: ownership.total_eksemplar,
+    authors: authorInfo.authors
+  });
+
   return {
     ...compactBase,
+    ...biblioSchema,
     __normalized: true,
     id,
     judul: title,
-    penulis: authorInfo.penulis,
+    penulis: biblioSchema.penulis || authorInfo.penulis,
     penulis_utama: authorInfo.penulis_utama,
     rekan_penulis: authorInfo.rekan_penulis,
     authors: authorInfo.authors,
-    kategori: category,
+    kategori: biblioSchema.kategori || category,
     jenis_karya: classification.jenis_karya,
     document_type: classification.document_type,
     classification_status: classification.classification_status,
     classification_confidence: classification.classification_confidence,
     classification_reason: classification.classification_reason,
     classification_signals: classification.signals,
-    isbn: cleanIsbn(isbnCandidate),
-    issn: cleanIsbn(issnCandidate),
+    isbn: cleanIsbnVal,
+    issn: cleanIssnVal,
     penerbit: publisher,
     nama_jurnal: venueName,
     volume: biblioVolume,
@@ -1458,10 +1485,8 @@ export function normalizeCollectionRecord(raw = {}, { activeLoans = [], index = 
     keywords: keywordsArr,
     kata_kunci: normalizeText(raw.kata_kunci, keywordsArr.join(', ')),
     cover_url: cleanCover,
-    lokasi_rak: ownership.is_uim_owned
-      ? normalizeText(raw.lokasi_rak || raw.call_number, ownership.is_physical ? 'Rak Koleksi Utama' : 'Repositori Digital UIM')
-      : `Referensi Eksternal (${ownership.owner_institution})`,
     ...ownership,
+    lokasi_rak: biblioSchema.lokasi_rak || (ownership.is_uim_owned ? '' : `Referensi (${ownership.owner_institution})`),
     ...links,
     status: raw.status || 'published',
     updatedAt: raw.updatedAt || raw.updated_at || new Date().toISOString()
@@ -1811,21 +1836,27 @@ export function normalizeCrawledCollectionBatch(rawInput, { existingItems = [], 
     const dup = findDuplicateMatch(normalized, dedupIndex);
     if (dup) {
       const existing = dup.existing;
-      // Enrich & Re-route: jika rekaman lama cacat metadata & entri baru punya klasifikasi valid,
-      // pulihkan metadata dan arahkan ke koleksi tujuan tanpa membuat duplikasi.
+      const hasVolatileOrEmptyCover =
+        !existing?.cover_url ||
+        /trycloudflare\.com|localhost:\d+|127\.0\.0\.1:\d+|ngrok|loca\.lt/i.test(String(existing.cover_url || ''));
+      const canRefreshCover = Boolean(hasVolatileOrEmptyCover && normalized.cover_url);
+
+      // Enrich & Re-route: jika rekaman lama cacat metadata atau sampulnya masih link tunnel sementara/kosong,
+      // pulihkan/perbarui rekaman tanpa membuat duplikasi.
       if (
-        isLegacyIncompleteRecord(existing) &&
-        normalized.jenis_karya !== COLLECTION_TYPES.PERLU_VERIFIKASI
+        (isLegacyIncompleteRecord(existing) && normalized.jenis_karya !== COLLECTION_TYPES.PERLU_VERIFIKASI) ||
+        canRefreshCover
       ) {
         const legacyId = String(existing.id || '');
-        const resolvedId =
-          normalized.jenis_karya === COLLECTION_TYPES.BUKU
+        const resolvedId = isLegacyIncompleteRecord(existing)
+          ? normalized.jenis_karya === COLLECTION_TYPES.BUKU
             ? sanitizeCollectionId(legacyId, 'book', idx)
             : rawEntry.id && !String(rawEntry.id).startsWith('crawled-')
             ? sanitizeCollectionId(rawEntry.id, 'karya', idx)
-            : `utm-${normalized.document_type || normalized.jenis_karya}-${idx + 1}`;
+            : `utm-${normalized.document_type || normalized.jenis_karya}-${idx + 1}`
+          : sanitizeCollectionId(legacyId, 'col', idx);
         const enriched = {
-          ...normalized,
+          ...(isLegacyIncompleteRecord(existing) ? normalized : { ...existing, ...normalized }),
           id: resolvedId,
           __isEnrichment: true,
           __legacyDocId: legacyId,

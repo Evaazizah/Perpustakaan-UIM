@@ -179,7 +179,12 @@ async function apiRequest(path, { method = 'GET', body = null, timeoutMs = REQUE
       signal: controller ? controller.signal : undefined
     });
     if (!res.ok) {
-      return { ok: false, available: true, status: res.status };
+      let errMsg = '';
+      try {
+        const errData = await res.json();
+        errMsg = errData?.error || errData?.detail || '';
+      } catch {}
+      return { ok: false, available: true, status: res.status, error: errMsg || `HTTP ${res.status}` };
     }
     const data = await res.json();
     return { ...data, ok: true, available: true };
@@ -245,6 +250,52 @@ export const backendDeleteStaging = (ids) =>
   Array.isArray(ids) && ids.length > 0
     ? apiRequest('/api/collections/staging', { method: 'DELETE', body: { ids } })
     : Promise.resolve({ ok: true, deleted: 0 });
+
+export const backendFetchExternalOcr = (url) =>
+  apiRequest('/api/collections/ocr/fetch', { method: 'POST', body: { url }, timeoutMs: 15000 });
+export const backendGetOcrInbox = () => apiRequest('/api/collections/ocr/inbox');
+export const backendPushOcrInbox = (items, catatan = 'Pemindaian OCR') =>
+  apiRequest('/api/collections/ocr/ingest', { method: 'POST', body: { items, catatan }, timeoutMs: 15000 });
+
+export const backendCacheRemoteCovers = (urls) =>
+  Array.isArray(urls) && urls.length > 0
+    ? apiRequest('/api/collections/covers/cache', { method: 'POST', body: { urls }, timeoutMs: 25000 })
+    : Promise.resolve({ ok: true, results: {} });
+
+/**
+ * Mengunduh dan menyimpan cover URL eksternal (termasuk link tunnel OCR/API)
+ * ke penyimpanan lokal backend (/api/collections/covers/...) agar tidak hilang saat offline/masuk ulang.
+ */
+export async function resolveLocalCoversOnRecords(records = []) {
+  if (!Array.isArray(records) || records.length === 0) return records;
+  const remoteUrls = Array.from(
+    new Set(
+      records
+        .map((r) => String(r?.cover_url || '').trim())
+        .filter((u) => /^https?:\/\//i.test(u))
+    )
+  );
+  if (remoteUrls.length === 0) return records;
+
+  try {
+    const res = await backendCacheRemoteCovers(remoteUrls);
+    const map = res?.ok && res.results && typeof res.results === 'object' ? res.results : null;
+    if (!map) return records;
+
+    return records.map((rec) => {
+      const orig = String(rec?.cover_url || '').trim();
+      const cachedUrl = orig && map[orig] ? map[orig] : null;
+      if (!cachedUrl || cachedUrl === orig) return rec;
+      return {
+        ...rec,
+        original_cover_url: rec.original_cover_url || orig,
+        cover_url: cachedUrl
+      };
+    });
+  } catch {
+    return records;
+  }
+}
 
 export const backendResetAllCollections = () =>
   apiRequest('/api/collections/reset', { method: 'DELETE' });

@@ -48,6 +48,7 @@ import {
   backendIncrementJournalMetric,
   backendDeleteJournal,
   backendDeleteJournals,
+  resolveLocalCoversOnRecords,
   syncBatchToFirestore,
   deleteIdsFromFirestoreQuietly
 } from './collectionStorage';
@@ -353,10 +354,11 @@ export async function submitJournalBatch(journalsArray) {
     });
   }
 
-  const backendRes = await backendUpsertJournalsBatch(newItems);
+  const itemsWithLocalCovers = await resolveLocalCoversOnRecords(newItems);
+  const backendRes = await backendUpsertJournalsBatch(itemsWithLocalCovers);
   const savedBatch = backendRes.ok
-    ? newItems.map((item) => ({ ...item, _backendSynced: true }))
-    : newItems;
+    ? itemsWithLocalCovers.map((item) => ({ ...item, _backendSynced: true }))
+    : itemsWithLocalCovers;
 
   const upsertMap = new Map(savedBatch.filter((item) => upsertIds.has(item.id)).map((item) => [item.id, item]));
   const updatedExisting = current.map((item) => (upsertMap.has(String(item.id)) ? upsertMap.get(String(item.id)) : item));
@@ -658,8 +660,9 @@ export async function submitJournal(data) {
     download_count: Number(data.download_count) || 0
   });
 
-  const backendRes = await backendUpsertJournalsBatch([newJournal]);
-  const savedRecord = backendRes.ok ? { ...newJournal, _backendSynced: true } : { ...newJournal };
+  const [journalWithLocalCover] = await resolveLocalCoversOnRecords([newJournal]);
+  const backendRes = await backendUpsertJournalsBatch([journalWithLocalCover]);
+  const savedRecord = backendRes.ok ? { ...journalWithLocalCover, _backendSynced: true } : { ...journalWithLocalCover };
 
   const updatedJournals = [savedRecord, ...journals];
   saveStoredJournals(updatedJournals);

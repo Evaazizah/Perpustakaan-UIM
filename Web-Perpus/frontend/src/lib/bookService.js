@@ -46,6 +46,7 @@ import {
   backendUpsertBooksBatch,
   backendUpdateBook,
   backendDeleteBooks,
+  resolveLocalCoversOnRecords,
   syncBatchToFirestore,
   deleteIdsFromFirestoreQuietly
 } from './collectionStorage';
@@ -336,8 +337,9 @@ export async function addBibliografi(newBook) {
     { activeLoans }
   );
 
-  const backendRes = await backendUpsertBooksBatch([book]);
-  const savedRecord = backendRes.ok ? { ...book, _backendSynced: true } : { ...book };
+  const [bookWithLocalCover] = await resolveLocalCoversOnRecords([book]);
+  const backendRes = await backendUpsertBooksBatch([bookWithLocalCover]);
+  const savedRecord = backendRes.ok ? { ...bookWithLocalCover, _backendSynced: true } : { ...bookWithLocalCover };
 
   let firestoreSyncError = null;
   if (isFirebaseConfigured() && db) {
@@ -345,7 +347,7 @@ export async function addBibliografi(newBook) {
       const cleanDoc = sanitizeForFirestore(savedRecord);
       delete cleanDoc._pendingSync;
       delete cleanDoc._backendSynced;
-      await setDoc(doc(db, 'books', book.id), cleanDoc);
+      await setDoc(doc(db, 'books', savedRecord.id), cleanDoc);
     } catch (err) {
       const code = err?.code || '';
       const msg = `${code ? `[${code}] ` : ''}${err?.message || 'Gagal menyimpan buku ke Firestore'}`;
@@ -470,10 +472,11 @@ export async function addBibliografiBatch(booksArray) {
     });
   }
 
-  const backendRes = await backendUpsertBooksBatch(formattedBooks);
+  const booksWithLocalCovers = await resolveLocalCoversOnRecords(formattedBooks);
+  const backendRes = await backendUpsertBooksBatch(booksWithLocalCovers);
   const savedBatch = backendRes.ok
-    ? formattedBooks.map((b) => ({ ...b, _backendSynced: true }))
-    : formattedBooks;
+    ? booksWithLocalCovers.map((b) => ({ ...b, _backendSynced: true }))
+    : booksWithLocalCovers;
 
   const remainingBooks = books.map((b) => {
     if (!upsertMap.has(String(b.id))) return b;
@@ -534,8 +537,9 @@ export async function updateBibliografi(id, updatedFields) {
   };
   const updated = normalizeCollectionRecord(merged, { activeLoans });
 
-  const backendRes = await backendUpdateBook(cleanId, updated);
-  const savedUpdated = backendRes.ok ? { ...updated, _backendSynced: true } : { ...updated };
+  const [updatedWithLocalCover] = await resolveLocalCoversOnRecords([updated]);
+  const backendRes = await backendUpdateBook(cleanId, updatedWithLocalCover);
+  const savedUpdated = backendRes.ok ? { ...updatedWithLocalCover, _backendSynced: true } : { ...updatedWithLocalCover };
 
   if (isFirebaseConfigured() && db) {
     try {

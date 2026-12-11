@@ -37,6 +37,23 @@ import {
   parseFlexibleJsonInput,
   sanitizeCoverUrl
 } from '../lib/collectionService';
+import {
+  backendFetchExternalOcr
+} from '../lib/collectionStorage';
+import {
+  mapRecordToBookFormData,
+  processOcrBatch,
+  readSerialOcrPort,
+  saveOcrBatchToCollections
+} from '../lib/ocrService';
+import {
+  DEFAULT_BIBLIO_FORM_STATE,
+  buildUnifiedCsvObjects,
+  formatAuthorsSemicolon,
+  mapRecordToBiblioFormData,
+  normalizeBibliographySchemaFields
+} from '../lib/bibliographySchema';
+import BibliographySchemaFields from '../components/BibliographySchemaFields';
 import { MetadataLookupPanel, CoverUploadField } from '../components/MetadataLookupPanel';
 import {
   getStoredLoans,
@@ -85,6 +102,7 @@ import {
   replyFeedbackItem
 } from '../lib/feedbackService';
 import JournalPortalModal from '../components/JournalPortalModal';
+import CollectionDetailPage from '../components/CollectionDetailPage';
 import InteractiveParticleMesh from '../components/InteractiveParticleMesh';
 import {
   Home,
@@ -168,6 +186,32 @@ import {
   Building2
 } from 'lucide-react';
 
+const SafeCoverThumb = ({ src, alt = '' }) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    return (
+      <div className="w-10 h-14 rounded border border-slate-200 bg-slate-100 text-slate-400 flex items-center justify-center shrink-0">
+        <BookOpen className="w-4 h-4" />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className="w-10 h-14 object-cover rounded border border-slate-200 shrink-0 bg-slate-100"
+    />
+  );
+};
+
 const SYSTEM_SUB_ITEMS = [
   { id: 'pengaturan_sistem', label: 'Pengaturan Sistem', icon: Settings },
   { id: 'lingkungan_sistem', label: 'Lingkungan Sistem', icon: Cpu },
@@ -207,13 +251,27 @@ const NAV_MODULES = [
 export default function AdminDashboard({
   currentUser,
   onLogout,
-  onSwitchToPublic
+  onSwitchToPublic,
+  onOpenCollectionPage,
+  initialNavTab = 'Beranda',
+  initialBiblioSubTab = 'daftar'
 }) {
   // Navigasi 9 Modul Utama
-  const [activeNavTab, setActiveNavTab] = useState('Beranda');
+  const [activeNavTab, setActiveNavTab] = useState(initialNavTab || 'Beranda');
 
   // Sub-navigasi per modul
-  const [biblioSubTab, setBiblioSubTab] = useState('daftar'); // 'daftar' | 'eksemplar' | 'eksemplarKeluar' | 'salinKatalog' | 'cetakLabel' | 'cetakBarcode' | 'eksporBiblio' | 'plugins'
+  const [biblioSubTab, setBiblioSubTab] = useState(initialBiblioSubTab || 'daftar'); // 'daftar' | 'eksemplar' | 'eksemplarKeluar' | 'salinKatalog' | 'cetakLabel' | 'cetakBarcode' | 'eksporBiblio' | 'plugins'
+  const [selectedDetailEntry, setSelectedDetailEntry] = useState(null);
+
+  const openCollectionPage = (item, sourceSubTab = biblioSubTab) => {
+    if (!item) return;
+    const normalized = normalizeCollectionRecord(item);
+    setActiveNavTab('Bibliografi');
+    setBiblioSubTab(sourceSubTab || 'daftar');
+    setIsBookFormOpen(false);
+    setSelectedDetailEntry({ item: normalized, sourceSubTab: sourceSubTab || 'daftar' });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   const [circSubTab, setCircSubTab] = useState('semua'); // 'semua' | 'dipinjam' | 'kembali' | 'terlambat' | 'reservasi' | 'aturan'
   const [memberSubTab, setMemberSubTab] = useState('semua'); // 'semua' | 'pending' | 'verified' | 'tipe' | 'cetakKartu' | 'ekspor'
   const [authoritySubTab, setAuthoritySubTab] = useState('pengarang'); // 'pengarang' | 'subjek' | 'penerbit' | 'lokasiRak'
@@ -379,6 +437,17 @@ export default function AdminDashboard({
   const [ocrConnectionMode, setOcrConnectionMode] = useState('cable'); // 'cable' | 'api'
   const [ocrStatus, setOcrStatus] = useState({ state: 'idle', message: '', data: null });
   const [ocrApiEndpoint, setOcrApiEndpoint] = useState('http://localhost:5000/api/ocr');
+  const [isOcrApiSpecOpen, setIsOcrApiSpecOpen] = useState(false);
+  const [ocrCopiedHint, setOcrCopiedHint] = useState('');
+  const [ocrPreviewBatch, setOcrPreviewBatch] = useState({
+    items: [],
+    rawMap: {},
+    removedReport: [],
+    stats: null,
+    coverDataUrl: '',
+    fileName: ''
+  });
+  const [isSavingOcrData, setIsSavingOcrData] = useState(false);
 
   const [isCrawlerModalOpen, setIsCrawlerModalOpen] = useState(false);
   const [crawledImportedFiles, setCrawledImportedFiles] = useState([]);
@@ -386,9 +455,107 @@ export default function AdminDashboard({
   const [isSavingCrawlerData, setIsSavingCrawlerData] = useState(false);
   const [crawlerSaveNotice, setCrawlerSaveNotice] = useState(null);
 
-  const handleOcrClick = () => {
+  const resetOcrPreviewState = () => {
     setOcrStatus({ state: 'idle', message: '', data: null });
+    setOcrPreviewBatch({
+      items: [],
+      rawMap: {},
+      removedReport: [],
+      stats: null,
+      coverDataUrl: '',
+      fileName: ''
+    });
+  };
+
+  const handleOcrClick = () => {
+    resetOcrPreviewState();
     setIsOcrModalOpen(true);
+  };
+
+  const handleAnalyzeOcrInput = async (
+    rawPayload,
+    {
+      fileName = ocrPreviewBatch.fileName || '',
+      coverUrl = ocrPreviewBatch.coverDataUrl || '',
+      defaultSource = 'OCR Scanner UIM',
+      apiOrigin = '',
+      enrichOnline = true,
+      forceType = 'auto'
+    } = {}
+  ) => {
+    const emptyCheck =
+      rawPayload == null ||
+      (typeof rawPayload === 'string' && !rawPayload.trim()) ||
+      (Array.isArray(rawPayload) && rawPayload.length === 0);
+    if (emptyCheck) {
+      setOcrStatus({
+        state: 'error',
+        message: 'Masukkan teks OCR, kode ISBN/DOI, unggah berkas hasil scan, atau ambil dari API/USB terlebih dahulu.',
+        data: null
+      });
+      return null;
+    }
+
+    setOcrStatus({
+      state: 'connecting',
+      message: 'Menganalisis, memvalidasi, dan mengklasifikasikan metadata hasil OCR...',
+      data: null
+    });
+
+    try {
+      const batch = await processOcrBatch(rawPayload, {
+        existingItems: [...books, ...academicWorks],
+        fileName,
+        coverUrl,
+        defaultSource,
+        apiOrigin,
+        forceType,
+        forceUimOwned: null,
+        enrichOnline
+      });
+
+      setOcrPreviewBatch((prev) => ({
+        ...prev,
+        items: batch.items || [],
+        rawMap: batch.rawMap || {},
+        removedReport: batch.removedReport || [],
+        stats: batch.stats || null,
+        coverDataUrl: coverUrl || prev.coverDataUrl || '',
+        fileName: fileName || prev.fileName || ''
+      }));
+
+      const st = batch.stats || {};
+      const bt = st.byType || {};
+      const removedCount = (batch.removedReport || []).length;
+
+      if (!batch.items || batch.items.length === 0) {
+        setOcrStatus({
+          state: 'error',
+          message:
+            removedCount > 0
+              ? `Tidak ada data valid yang dapat disimpan (${removedCount} entri disaring/dihapus otomatis karena tidak valid atau duplikat).`
+              : 'Metadata tidak terbaca. Pastikan berisi Judul + Penulis, atau kode ISBN/DOI yang valid.',
+          data: null
+        });
+        return batch;
+      }
+
+      setOcrStatus({
+        state: 'success',
+        message: `Siap disimpan: ${batch.items.length} koleksi valid (${bt.buku || 0} Buku, ${bt.jurnal || 0} Jurnal, ${bt.artikel || 0} Artikel, ${bt.skripsi || 0} Skripsi, ${bt.perlu_verifikasi || 0} Perlu Verifikasi)${
+          removedCount > 0 ? `. ${removedCount} entri duplikat/tidak valid dibersihkan otomatis.` : '.'
+        }`,
+        data: batch.items[0]
+      });
+      return batch;
+    } catch (err) {
+      setOcrStatus({
+        state: 'error',
+        message: err?.message || 'Gagal menganalisis metadata hasil OCR.',
+        data: null
+      });
+      return null;
+    }
   };
 
   const handleTriggerCableOcr = async () => {
@@ -400,20 +567,42 @@ export default function AdminDashboard({
 
     try {
       if ('serial' in navigator) {
-        // Memicu dialog seleksi port USB/Serial resmi browser
         const port = await navigator.serial.requestPort();
-        await port.open({ baudRate: 9600 });
+        if (!port.readable) {
+          await port.open({ baudRate: 9600 });
+        }
         setOcrStatus({
-          state: 'success',
-          message: 'Kabel data USB terhubung! Menunggu pengiriman data...',
+          state: 'connecting',
+          message: 'Kabel data USB tersambung! Menunggu kiriman data metadata dari alat OCR...',
           data: null
         });
+        const serialText = await readSerialOcrPort(port, { timeoutMs: 8000 });
+        try {
+          await port.close();
+        } catch {}
+        if (!serialText) {
+          setOcrStatus({
+            state: 'error',
+            message: 'Port USB terhubung namun tidak ada data yang dikirimkan dari perangkat dalam 8 detik.',
+            data: null
+          });
+          return;
+        }
+        const batch = await handleAnalyzeOcrInput(serialText, { defaultSource: 'USB Serial OCR Scanner' });
+        if (batch?.items?.length > 0) {
+          setIsSavingOcrData(true);
+          try {
+            await finalizeAndRouteOcrBatch(batch, 'USB Serial OCR Scanner');
+          } finally {
+            setIsSavingOcrData(false);
+          }
+        }
       } else if ('usb' in navigator) {
         const device = await navigator.usb.requestDevice({ filters: [] });
         await device.open();
         setOcrStatus({
-          state: 'success',
-          message: `Perangkat ${device.productName || 'USB'} terhubung!`,
+          state: 'error',
+          message: `Perangkat "${device.productName || 'USB'}" terdeteksi, tetapi perangkat tidak menyediakan antarmuka Serial (Web Serial) untuk mengirim metadata teks/JSON secara langsung.`,
           data: null
         });
       } else {
@@ -431,79 +620,244 @@ export default function AdminDashboard({
     }
   };
 
-  const handleTriggerApiOcr = async () => {
+  const OCR_API_SAMPLE_JSON = JSON.stringify(
+    {
+      status: 'ok',
+      items: [
+        {
+          judul: 'Rekayasa Perangkat Lunak Perpustakaan Digital',
+          penulis: 'Dr. Ahmad Fauzan, M.Kom.; Siti Aminah, M.Sc.',
+          isbn: '978-623-418-209-1',
+          penerbit: 'UIM Press Pamekasan',
+          tempat_terbit: 'Pamekasan',
+          tahun_terbit: 2025,
+          edisi: 'Cet. 1',
+          kolasi: 'xii, 240 hlm.; 21 cm',
+          bahasa: 'Indonesia',
+          subjek: 'Teknologi Informasi',
+          abstrak: 'Panduan lengkap arsitektur sistem perpustakaan digital modern.',
+          lokasi: 'Fak. Teknik',
+          tipe_koleksi: 'Teknik Informatika',
+          lokasi_rak: '101',
+          sumber_perolehan: 'Beli',
+          klasifikasi: '005.1',
+          nomor_panggil: '005.1 FAU r',
+          salin: 3,
+          kode_eksemplar: 'UIM-B1001',
+          sembunyikan_opac: 'tunjukan',
+          promosikan_beranda: 'promosikan',
+          jenis_karya: 'buku',
+          is_uim_owned: true
+        },
+        {
+          judul: 'Penerapan OCR pada Katalogisasi Jurnal Ilmiah Kampus',
+          penulis: 'Nurul Hidayati, M.Kom.',
+          issn: '2549-8871',
+          doi: '10.31537/jsi.v9i3.1502',
+          penerbit: 'LPPM UIM Pamekasan',
+          tempat_terbit: 'Pamekasan',
+          tahun_terbit: 2025,
+          edisi: 'Vol. 9 No. 3',
+          kolasi: '12 hlm.',
+          bahasa: 'Indonesia',
+          subjek: 'Teknologi Informasi',
+          abstrak: 'Evaluasi pemisahan otomatis metadata OCR untuk jurnal kampus.',
+          lokasi: 'Jurnal',
+          tipe_koleksi: 'Jurnal Nasional',
+          lokasi_rak: '205',
+          sumber_perolehan: 'Hadiah/Hibah',
+          klasifikasi: '025.3',
+          nomor_panggil: '025.3 HID p',
+          salin: 1,
+          kode_eksemplar: 'UIM-J2001',
+          sembunyikan_opac: 'tunjukan',
+          promosikan_beranda: 'promosikan',
+          jenis_karya: 'jurnal',
+          is_uim_owned: true
+        }
+      ]
+    },
+    null,
+    2
+  );
+
+  const handleCopyOcrSnippet = async (text, label) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setOcrCopiedHint(label);
+      setTimeout(() => setOcrCopiedHint(''), 2000);
+    } catch {
+      setOcrCopiedHint('');
+    }
+  };
+
+  const finalizeAndRouteOcrBatch = async (batch, sourceLabel) => {
+    const result = await saveOcrBatchToCollections(batch.items || [], {
+      rawMap: batch.rawMap || {},
+      removedReport: batch.removedReport || [],
+      sourceLabel
+    });
+
+    await loadAllData();
+    if (result.sweptLogs.length > 0) {
+      setAutoSweepReport({
+        timestamp: new Date().toISOString(),
+        fileName: sourceLabel,
+        savedCount: result.savedTotal,
+        removed: result.sweptLogs
+      });
+    }
+
+    const storageLabel = result.backendSavedAny
+      ? 'Database SQLite & IndexedDB peramban'
+      : 'Database Lokal (IndexedDB) peramban';
+    if (result.syncWarnings.length > 0) {
+      setStagingSyncWarning(
+        `Hasil OCR tersimpan aman di ${storageLabel}, namun sinkronisasi Cloud Firestore tertunda (${result.syncWarnings.join('; ')}).`
+      );
+    }
+
+    const detailLines = [
+      result.counts.daftar > 0 ? `• ${result.counts.daftar} Buku Teks -> Halaman Buku Teks` : null,
+      result.counts.jurnal > 0 ? `• ${result.counts.jurnal} Jurnal Ilmiah -> Halaman Jurnal Ilmiah` : null,
+      result.counts.artikel > 0 ? `• ${result.counts.artikel} Artikel & Prosiding -> Halaman Artikel & Prosiding` : null,
+      result.counts.skripsi > 0 ? `• ${result.counts.skripsi} Repository Skripsi -> Halaman Repository Skripsi` : null,
+      result.counts.staging > 0 ? `• ${result.counts.staging} Perlu Verifikasi -> Halaman Kurasi Data` : null
+    ].filter(Boolean);
+
+    alert(
+      `Hasil OCR Berhasil Disimpan ke ${storageLabel}!\n\n${detailLines.join('\n')}` +
+      (result.sweptLogs.length > 0 ? `\n\n${result.sweptLogs.length} data duplikat/tidak valid dibersihkan otomatis.` : '')
+    );
+
+    setIsOcrModalOpen(false);
+    resetOcrPreviewState();
+    setBiblioSubTab(result.targetSubTab || 'daftar');
+    return result;
+  };
+
+  const handleTriggerApiOcr = async ({ autoSave = true } = {}) => {
+    const endpoint = String(ocrApiEndpoint || '').trim();
+    if (!endpoint) {
+      setOcrStatus({ state: 'error', message: 'Masukkan URL endpoint API OCR terlebih dahulu.', data: null });
+      return;
+    }
+
     setOcrStatus({
       state: 'connecting',
-      message: `Menghubungi endpoint API ${ocrApiEndpoint}...`,
+      message: `Menghubungi endpoint API ${endpoint}...`,
       data: null
     });
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-      const res = await fetch(ocrApiEndpoint, {
-        method: 'GET',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const json = await res.json();
-        const payload = json.data || json;
-        if (payload && (payload.judul || payload.title)) {
-          const formatted = {
-            judul: payload.judul || payload.title || 'Tanpa Judul',
-            penulis: payload.penulis || payload.author || 'Anonim',
-            isbn: payload.isbn || '',
-            kategori: payload.kategori || payload.category || 'Umum',
-            sinopsis: payload.sinopsis || payload.description || ''
-          };
-          await ingestStagingData({
-            sumber: 'ocr',
-            metadata: formatted,
-            catatan: `Diterima dari endpoint API OCR: ${ocrApiEndpoint}`
+      let payloadData = null;
+      const proxyRes = await backendFetchExternalOcr(endpoint);
+      if (proxyRes?.ok && proxyRes.data !== undefined) {
+        payloadData = proxyRes.data;
+      } else {
+        // Fallback langsung dari peramban (penting jika API teman berjalan di localhost perangkat admin sendiri)
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        try {
+          const res = await fetch(endpoint, {
+            method: 'GET',
+            headers: { Accept: 'application/json, text/plain, */*' },
+            signal: controller.signal
           });
-          await loadStagingData();
-
-          setOcrStatus({
-            state: 'success',
-            message: 'Berhasil menerima data bibliografi dari endpoint API rekan tim!',
-            data: formatted
-          });
-          return;
+          clearTimeout(timeoutId);
+          if (!res.ok) {
+            throw new Error(`Server API merespons kode HTTP ${res.status}`);
+          }
+          const text = await res.text();
+          try {
+            payloadData = JSON.parse(text);
+          } catch {
+            payloadData = text;
+          }
+        } catch (directErr) {
+          clearTimeout(timeoutId);
+          throw new Error(proxyRes?.error || directErr?.message || 'Endpoint tidak dapat dijangkau.');
         }
       }
-      throw new Error(`Server API merespons kode HTTP ${res.status}`);
+
+      let apiOrigin = '';
+      try {
+        apiOrigin = new URL(endpoint).origin;
+      } catch {}
+      const batch = await handleAnalyzeOcrInput(payloadData, {
+        defaultSource: `API OCR (${endpoint})`,
+        apiOrigin
+      });
+      if (autoSave && batch?.items?.length > 0) {
+        setIsSavingOcrData(true);
+        try {
+          await finalizeAndRouteOcrBatch(batch, `API OCR (${endpoint})`);
+        } finally {
+          setIsSavingOcrData(false);
+        }
+      }
     } catch (err) {
       setOcrStatus({
         state: 'error',
-        message: `Gagal terhubung ke API (${ocrApiEndpoint}). Pastikan server aplikasi OCR rekan tim sudah aktif dan berjalan.`,
+        message: `Gagal terhubung ke API (${endpoint}): ${err?.message || 'Pastikan server OCR teman Anda sedang aktif dan bisa diakses.'}`,
         data: null
       });
     }
   };
 
-  const handleTriggerSimulatedOcr = async () => {
-    const mockPayload = {
-      judul: 'Metodologi Penelitian Kuantitatif, Kualitatif, dan R&D',
-      penulis: 'Prof. Dr. Sugiyono, M.Pd.',
-      isbn: '978-602-865-421-0',
-      kategori: 'Pendidikan',
-      sinopsis: 'Contoh simulasi metadata hasil pemindaian OCR.'
-    };
-    await ingestStagingData({
-      sumber: 'ocr',
-      metadata: mockPayload,
-      catatan: 'Simulasi Pengujian Demo OCR'
-    });
-    await loadStagingData();
-    setOcrStatus({
-      state: 'success',
-      message: 'Simulasi demo berhasil! Data contoh telah dimasukkan ke antrean kurasi.',
-      data: mockPayload
-    });
+  const handleSaveOcrAutoSplit = async () => {
+    if (!ocrPreviewBatch.items || ocrPreviewBatch.items.length === 0) return;
+    setIsSavingOcrData(true);
+    try {
+      await finalizeAndRouteOcrBatch(
+        ocrPreviewBatch,
+        ocrPreviewBatch.fileName || 'Pemindaian OCR'
+      );
+      setIsSavingOcrData(false);
+    } catch (err) {
+      setIsSavingOcrData(false);
+      alert('Gagal menyimpan hasil OCR ke database: ' + (err?.message || err));
+    }
+  };
+
+  const handleSaveOcrToStaging = async () => {
+    if (!ocrPreviewBatch.items || ocrPreviewBatch.items.length === 0) return;
+    setIsSavingOcrData(true);
+    try {
+      const stagingPayload = ocrPreviewBatch.items.map((item) => ({
+        ...item,
+        raw_json: ocrPreviewBatch.rawMap[item.id] || item
+      }));
+      const res = await ingestStagingDataBatch(stagingPayload, {
+        sumber: 'ocr',
+        catatan: `Pemindaian OCR (${ocrPreviewBatch.fileName || 'Scanner'})`
+      });
+      await loadStagingData();
+      setIsSavingOcrData(false);
+
+      const sweptLogs = [
+        ...(ocrPreviewBatch.removedReport || []).map((r) => ({ ...r, source: 'Pemindaian OCR' })),
+        ...(res?.syncSummary?.sweptExisting || []).map((s) => ({ ...s, category: 'invalid', source: 'Database Staging' })),
+        ...(res?.syncSummary?.rejectedInvalid || []).map((s) => ({ ...s, category: 'invalid', source: 'Validasi Staging' }))
+      ];
+      if (sweptLogs.length > 0) {
+        setAutoSweepReport({
+          timestamp: new Date().toISOString(),
+          fileName: ocrPreviewBatch.fileName || 'Staging OCR',
+          savedCount: res.length,
+          removed: sweptLogs
+        });
+      }
+
+      const storageLabel = res?.syncSummary?.backendSynced ? 'Database SQLite & IndexedDB' : 'Database Lokal (IndexedDB)';
+      alert(`Berhasil mengirim ${res.length} data OCR ke Kurasi Data (${storageLabel})!`);
+      setIsOcrModalOpen(false);
+      resetOcrPreviewState();
+      setBiblioSubTab('staging');
+    } catch (err) {
+      setIsSavingOcrData(false);
+      alert('Gagal mengirim data OCR ke Staging Area: ' + (err?.message || err));
+    }
   };
 
   const resetCrawlerPreviewState = () => {
@@ -540,33 +894,11 @@ export default function AdminDashboard({
             defaultSource: `JSON Crawling (${file.name})`
           });
         } else if (file.name.toLowerCase().endsWith('.csv') || file.name.toLowerCase().endsWith('.txt')) {
-          const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
-          if (lines.length > 1) {
-            const header = lines[0].split(',').map((h) => h.trim().toLowerCase().replace(/["']/g, ''));
-            const csvObjects = lines.slice(1).map((line) => {
-              const cols = line.split(',').map((c) => c.trim().replace(/^["']|["']$/g, ''));
-              const getVal = (colName) => {
-                const i = header.findIndex((h) => h.includes(colName));
-                return i >= 0 ? cols[i] : '';
-              };
-              return {
-                judul: getVal('judul') || getVal('title') || cols[0],
-                penulis: getVal('penulis') || getVal('author') || cols[1],
-                isbn: getVal('isbn') || cols[2],
-                issn: getVal('issn'),
-                doi: getVal('doi'),
-                kategori: getVal('kategori') || getVal('category') || 'Umum',
-                penerbit: getVal('penerbit') || getVal('publisher'),
-                tahun: getVal('tahun') || getVal('year'),
-                universitas: getVal('universitas') || getVal('institusi') || getVal('institution'),
-                url: getVal('url') || getVal('link'),
-                sinopsis: getVal('sinopsis') || getVal('abstract') || getVal('desc'),
-                source: 'File CSV Crawling'
-              };
-            });
+          const csvObjects = buildUnifiedCsvObjects(rawText, `File CSV Crawling (${file.name})`);
+          if (csvObjects.length > 0) {
             batchResult = normalizeCrawledCollectionBatch(csvObjects, {
               existingItems,
-              defaultSource: 'File CSV Crawling'
+              defaultSource: `File CSV Crawling (${file.name})`
             });
           } else {
             batchResult = { items: [], duplicates: [], invalid: [], stats: { totalRead: 0, validCount: 0, duplicateCount: 0, invalidCount: 0, byType: {} } };
@@ -789,25 +1121,7 @@ export default function AdminDashboard({
     }
   };
 
-  const DEFAULT_BOOK_FORM_DATA = {
-    judul: '',
-    penulis: '',
-    kategori: 'Ilmu-ilmu Sosial',
-    jenis_karya: 'auto',
-    isbn: '',
-    doi: '',
-    penerbit: 'UIM Press Pamekasan',
-    tahun_terbit: new Date().getFullYear(),
-    salin: 1,
-    lokasi_rak: 'Rak Koleksi Utama',
-    universitas: 'Universitas Islam Madura',
-    is_uim_owned: true,
-    sinopsis: '',
-    cover_url: '',
-    file_url: '',
-    download_allowed: false,
-    isPromoted: true
-  };
+  const DEFAULT_BOOK_FORM_DATA = DEFAULT_BIBLIO_FORM_STATE;
 
   const [bookFormData, setBookFormData] = useState(DEFAULT_BOOK_FORM_DATA);
 
@@ -817,7 +1131,20 @@ export default function AdminDashboard({
       ...DEFAULT_BOOK_FORM_DATA,
       jenis_karya: typeof defaultJenis === 'string' ? defaultJenis : 'auto'
     });
+    setSelectedDetailEntry(null);
+    setActiveNavTab('Bibliografi');
     setIsBookFormOpen(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openEditBookForm = (record) => {
+    if (!record) return;
+    setEditingBook(record);
+    setBookFormData(mapRecordToBiblioFormData(record));
+    setSelectedDetailEntry(null);
+    setActiveNavTab('Bibliografi');
+    setIsBookFormOpen(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // State Sirkulasi
@@ -1069,18 +1396,25 @@ export default function AdminDashboard({
             raw_json: stagingItem.raw_json
           }
         : { ...baseMeta, raw_json: stagingItem.raw_json };
+      const remainingBeforeApprove = stagingList.filter((i) => i.id !== stagingItem.id).length;
       const promoted = await approveStagingItem(stagingItem.id, curated);
       await loadStagingData();
       loadAllData();
+      const targetJenis = promoted?.jenis_karya || curated?.jenis_karya || COLLECTION_TYPES.BUKU;
+      const targetSubTab = targetJenis === COLLECTION_TYPES.BUKU ? 'daftar' : targetJenis;
+      const targetPageName = COLLECTION_TYPE_LABELS[targetJenis] || 'Katalog Bibliografi';
       const warnMsg = promoted?.stagingSyncError || promoted?.firestoreSyncError;
       if (warnMsg) {
-        setStagingSyncWarning(`Persetujuan tersimpan di lokal, namun gagal sinkron ke Firestore: ${warnMsg}`);
+        setStagingSyncWarning(`Persetujuan tersimpan di database lokal, namun sinkronisasi Cloud Firestore tertunda: ${warnMsg}`);
       }
       alert(
         warnMsg
-          ? `Koleksi "${curated?.judul || baseMeta?.judul}" disetujui di lokal, tetapi sinkronisasi Firestore gagal: ${warnMsg}`
-          : `Koleksi "${curated?.judul || baseMeta?.judul}" berhasil disetujui dan masuk ke katalog!`
+          ? `Koleksi "${curated?.judul || baseMeta?.judul}" disetujui dan masuk ke halaman "${targetPageName}" (lokal/SQLite), sinkronisasi Cloud Firestore tertunda.`
+          : `Koleksi "${curated?.judul || baseMeta?.judul}" berhasil disetujui dan ditempatkan ke halaman "${targetPageName}"!`
       );
+      if (remainingBeforeApprove === 0 && targetSubTab) {
+        setBiblioSubTab(targetSubTab);
+      }
     } catch (e) {
       alert('Gagal menyetujui data: ' + e.message);
     }
@@ -1096,24 +1430,6 @@ export default function AdminDashboard({
       }
       alert('Data berhasil ditolak.');
     }
-  };
-
-  const handleSimulateIngestion = async () => {
-    const sample = {
-      sumber: 'ocr',
-      metadata: {
-        judul: 'Pengantar Sistem Informasi Berbasis AI di Kampus',
-        penulis: 'Dr. Mohammad Ridwan, M.Kom',
-        isbn: '978-602-998-123-9',
-        kategori: 'Teknologi Informasi',
-        sinopsis: 'Contoh metadata pemindaian OCR.'
-      },
-      catatan: 'Pemindaian OCR'
-    };
-
-    await ingestStagingData(sample);
-    await loadStagingData();
-    alert('Contoh data OCR berhasil dimasukkan ke antrean kurasi!');
   };
 
   // Theme color styling
@@ -1173,16 +1489,31 @@ export default function AdminDashboard({
       const targetType = classified.jenis_karya;
       const cleanCover = sanitizeCoverUrl(bookFormData.cover_url);
       const isUimOwned = bookFormData.is_uim_owned !== false;
+      const totalCopies = isUimOwned ? Math.max(0, Number(bookFormData.salin) || 0) : 0;
+      const isbnIssnVal = String(bookFormData.isbn_issn || bookFormData.isbn || bookFormData.issn || '').trim();
+      const isIssn = /^\d{4}[-\s]?\d{3}[\dXx]$/.test(isbnIssnVal);
+      const schemaNormalized = normalizeBibliographySchemaFields(bookFormData, {
+        jenis_karya: targetType,
+        isbn: isIssn ? bookFormData.isbn || '' : isbnIssnVal,
+        issn: isIssn ? isbnIssnVal : bookFormData.issn || '',
+        publisher: (bookFormData.penerbit || (isUimOwned ? 'UIM Press Pamekasan' : '')).trim(),
+        synopsis: bookFormData.abstrak || bookFormData.sinopsis || '',
+        category: bookFormData.subjek || bookFormData.kategori || 'Umum',
+        yearVal: Number(bookFormData.tahun_terbit || bookFormData.tahun) || new Date().getFullYear(),
+        isUimOwned,
+        totalCopies,
+        authors: formatAuthorsSemicolon(bookFormData.penulis)
+          .split(';')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      });
 
       const payload = {
         ...bookFormData,
+        ...schemaNormalized,
         judul: bookFormData.judul.trim(),
-        penulis: bookFormData.penulis.trim(),
-        penerbit: (bookFormData.penerbit || (isUimOwned ? 'UIM Press Pamekasan' : '')).trim(),
-        tahun_terbit: Number(bookFormData.tahun_terbit || bookFormData.tahun) || new Date().getFullYear(),
-        tahun: Number(bookFormData.tahun_terbit || bookFormData.tahun) || new Date().getFullYear(),
-        salin: isUimOwned ? Math.max(0, Number(bookFormData.salin) || 0) : 0,
-        total_eksemplar: isUimOwned ? Math.max(0, Number(bookFormData.salin) || 0) : 0,
+        isbn: isIssn ? bookFormData.isbn || '' : isbnIssnVal,
+        issn: isIssn ? isbnIssnVal : bookFormData.issn || '',
         cover_url: cleanCover,
         jenis_karya: targetType,
         manual_override: Boolean(isManualChoice),
@@ -1192,7 +1523,21 @@ export default function AdminDashboard({
       };
 
       if (editingBook) {
-        await updateBibliografi(editingBook.id, payload);
+        const isEditingJournal =
+          editingBook.jenis_karya &&
+          editingBook.jenis_karya !== COLLECTION_TYPES.BUKU &&
+          academicWorks.some((w) => String(w.id) === String(editingBook.id));
+        if (isEditingJournal) {
+          await submitJournal({
+            ...payload,
+            id: editingBook.id,
+            status: editingBook.status || 'published',
+            penulis_utama: payload.penulis,
+            abstrak_id: payload.abstrak || payload.sinopsis || ''
+          });
+        } else {
+          await updateBibliografi(editingBook.id, payload);
+        }
       } else if (
         targetType === COLLECTION_TYPES.JURNAL ||
         targetType === COLLECTION_TYPES.ARTIKEL ||
@@ -1201,7 +1546,7 @@ export default function AdminDashboard({
         await submitJournal({
           ...payload,
           penulis_utama: payload.penulis,
-          abstrak_id: payload.sinopsis || '',
+          abstrak_id: payload.abstrak || payload.sinopsis || '',
           uploader_role: 'admin',
           uploader_nama: currentUser?.nama || 'Admin Pustakawan UIM'
         });
@@ -1211,6 +1556,11 @@ export default function AdminDashboard({
         setBiblioSubTab('daftar');
       }
       await loadAllData();
+      setSelectedDetailEntry((prev) =>
+        prev?.item && editingBook && String(prev.item.id) === String(editingBook.id)
+          ? { ...prev, item: normalizeCollectionRecord({ ...editingBook, ...payload }) }
+          : prev
+      );
       setIsBookFormOpen(false);
       setEditingBook(null);
       setBookFormData(DEFAULT_BOOK_FORM_DATA);
@@ -1758,6 +2108,8 @@ export default function AdminDashboard({
   // Render Konten Submenu Sidebar (Bisa untuk Desktop maupun Mobile Drawer)
   const renderSidebarContent = (isMobile = false, isCollapsed = false) => {
     const handleSubClick = (action) => {
+      setSelectedDetailEntry(null);
+      setIsBookFormOpen(false);
       if (action) action();
       if (isMobile) setIsMobileSidebarOpen(false);
     };
@@ -2538,6 +2890,8 @@ export default function AdminDashboard({
                   <button
                     key={tab.id}
                     onClick={() => {
+                      setSelectedDetailEntry(null);
+                      setIsBookFormOpen(false);
                       setActiveNavTab(tab.id);
                       setIsMobileSidebarOpen(false);
                     }}
@@ -2973,6 +3327,211 @@ export default function AdminDashboard({
           {/* ================= 2. MODUL BIBLIOGRAFI ================= */}
           {activeNavTab === 'Bibliografi' && (
             <div className="space-y-4 max-w-7xl">
+              {isBookFormOpen ? (() => {
+                const previewType =
+                  bookFormData.jenis_karya && bookFormData.jenis_karya !== 'auto'
+                    ? {
+                        jenis_karya: bookFormData.jenis_karya,
+                        classification_reason: 'Dipilih manual oleh Admin'
+                      }
+                    : classifyCollectionMetadata({
+                        ...bookFormData,
+                        source: bookFormData.is_uim_owned !== false ? 'Input Manual Admin UIM' : 'Referensi Eksternal'
+                      });
+
+                return (
+                  <div className="max-w-5xl space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsBookFormOpen(false);
+                            setEditingBook(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                          <span>Kembali ke Daftar</span>
+                        </button>
+                        <div>
+                          <h1 className="text-lg sm:text-xl font-bold text-slate-800 flex items-center gap-2">
+                            <BookOpen className="w-5 h-5 text-[#0284c7]" />
+                            <span>{editingBook ? 'Sunting Bibliografi Koleksi' : 'Tambah Bibliografi Koleksi Baru'}</span>
+                          </h1>
+                          <p className="text-xs text-slate-500">
+                            Formulir penginputan manual standar SLiMS 9 &amp; penempatan otomatis sesuai kategori koleksi.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <form
+                      onSubmit={handleBookFormSubmit}
+                      className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6 space-y-4 text-xs text-slate-700"
+                    >
+                      <MetadataLookupPanel
+                        accentColor="sky"
+                        isbnValue={bookFormData.isbn_issn || bookFormData.isbn || ''}
+                        doiValue={bookFormData.doi || ''}
+                        judulValue={bookFormData.judul || ''}
+                        onApplyMetadata={(candidate) => {
+                          setBookFormData((prev) => ({
+                            ...prev,
+                            ...mapRecordToBiblioFormData({
+                              ...prev,
+                              ...candidate,
+                              judul: candidate.judul && candidate.judul !== 'Tanpa Judul' ? candidate.judul : prev.judul,
+                              penulis: candidate.penulis && candidate.penulis !== 'Anonim' ? candidate.penulis : prev.penulis,
+                              subjek: candidate.subjek || candidate.kategori || prev.subjek || 'Umum',
+                              abstrak: candidate.abstrak || candidate.sinopsis || candidate.abstrak_id || prev.abstrak || '',
+                              cover_url: sanitizeCoverUrl(candidate.cover_url) || prev.cover_url || '',
+                              file_url: candidate.pdf_url || candidate.source_url || prev.file_url || '',
+                              jenis_karya:
+                                !editingBook && candidate.jenis_karya && candidate.jenis_karya !== COLLECTION_TYPES.PERLU_VERIFIKASI
+                                  ? candidate.jenis_karya
+                                  : prev.jenis_karya || 'auto'
+                            }, DEFAULT_BOOK_FORM_DATA)
+                          }));
+                        }}
+                      />
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                        <div>
+                          <label className="block font-bold text-slate-800 mb-1">Penempatan Halaman Koleksi</label>
+                          <select
+                            value={bookFormData.jenis_karya || 'auto'}
+                            onChange={(e) => setBookFormData({ ...bookFormData, jenis_karya: e.target.value })}
+                            className="w-full px-3 py-2 bg-white border rounded-lg"
+                          >
+                            <option value="auto">Otomatis (Deteksi Metadata)</option>
+                            <option value="buku">Buku Teks</option>
+                            <option value="jurnal">Jurnal Ilmiah</option>
+                            <option value="artikel">Artikel &amp; Prosiding</option>
+                            <option value="skripsi">Repository Skripsi</option>
+                          </select>
+                        </div>
+                        <div className="flex flex-col justify-center">
+                          <span className="text-[10px] font-bold uppercase text-slate-500">Klasifikasi Terdeteksi</span>
+                          <div className="mt-1">
+                            <span className={`inline-block px-2.5 py-1 rounded font-bold text-[11px] ${
+                              previewType.jenis_karya === 'perlu_verifikasi'
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : 'bg-sky-100 text-sky-900 border border-sky-200'
+                            }`}>
+                              {COLLECTION_TYPE_LABELS[previewType.jenis_karya] || 'Perlu Verifikasi'}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-slate-500 mt-1 line-clamp-1" title={previewType.classification_reason}>
+                            {previewType.classification_reason}
+                          </span>
+                        </div>
+                      </div>
+
+                      <BibliographySchemaFields
+                        formData={bookFormData}
+                        setFormData={setBookFormData}
+                        datalistId="admin-biblio-subjek-list"
+                      />
+
+                      <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 font-bold text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={bookFormData.is_uim_owned !== false}
+                              onChange={(e) => setBookFormData({ ...bookFormData, is_uim_owned: e.target.checked })}
+                            />
+                            <span>Inventaris Resmi Perpustakaan UIM (Bisa Dipinjam Fisik)</span>
+                          </label>
+                          <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(bookFormData.download_allowed)}
+                              onChange={(e) => setBookFormData({ ...bookFormData, download_allowed: e.target.checked })}
+                            />
+                            <span>Izinkan Download File</span>
+                          </label>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">Institusi Pemilik</label>
+                            <input type="text" value={bookFormData.universitas || ''} onChange={(e) => setBookFormData({ ...bookFormData, universitas: e.target.value })} className="w-full px-3 py-1.5 bg-white border rounded" placeholder="Universitas Islam Madura" />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">Tautan File / Sumber Digital (Opsional)</label>
+                            <input type="url" value={bookFormData.file_url || ''} onChange={(e) => setBookFormData({ ...bookFormData, file_url: e.target.value })} className="w-full px-3 py-1.5 bg-white border rounded font-mono" placeholder="https://..." />
+                          </div>
+                        </div>
+                      </div>
+
+                      <CoverUploadField
+                        coverUrl={bookFormData.cover_url || ''}
+                        onChangeCover={(val) => setBookFormData({ ...bookFormData, cover_url: val })}
+                        judul={bookFormData.judul || ''}
+                      />
+
+                      <div className="pt-4 border-t border-slate-200 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsBookFormOpen(false);
+                            setEditingBook(null);
+                          }}
+                          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-5 py-2 bg-[#0284c7] hover:bg-[#0369a1] text-white rounded-lg font-bold shadow-xs cursor-pointer"
+                        >
+                          {editingBook ? 'Simpan Perubahan' : 'Simpan Koleksi'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                );
+              })() : selectedDetailEntry?.item ? (
+                <CollectionDetailPage
+                  item={selectedDetailEntry.item}
+                  mode="admin"
+                  currentUser={currentUser}
+                  activeLoans={activeLoans}
+                  backLabel="Kembali ke Daftar Koleksi"
+                  onBack={() => setSelectedDetailEntry(null)}
+                  onEditItem={(rec) => openEditBookForm(rec)}
+                  onOpenPublicPreview={(rec) => {
+                    if (onOpenCollectionPage) {
+                      onOpenCollectionPage(rec, selectedDetailEntry.sourceSubTab || biblioSubTab);
+                    } else if (onSwitchToPublic) {
+                      onSwitchToPublic();
+                    }
+                  }}
+                  onApproveItem={async (rec) => {
+                    if (rec.status === 'pending' && academicWorks.some((w) => String(w.id) === String(rec.id))) {
+                      await updateJournalStatus(rec.id, 'published', 'Disetujui pustakawan');
+                      await loadAllData();
+                      setSelectedDetailEntry((prev) =>
+                        prev ? { ...prev, item: { ...prev.item, status: 'published' } } : null
+                      );
+                    }
+                  }}
+                  onDeleteItem={async (rec) => {
+                    const isJournalRow = academicWorks.some((w) => String(w.id) === String(rec.id));
+                    if (isJournalRow) {
+                      if (!confirm(`Hapus "${rec.judul}" dari basis data?`)) return;
+                      await deleteJournal(rec.id);
+                      await loadAllData();
+                      setSelectedDetailEntry(null);
+                    } else {
+                      await handleDeleteSingleBook(rec);
+                      setSelectedDetailEntry(null);
+                    }
+                  }}
+                />
+              ) : (
+              <>
               {/* Navigasi Cepat Halaman Penempatan Masing-masing Jenis Koleksi */}
               {(() => {
                 const countJurnalTab = academicWorks.filter((w) => (w.jenis_karya || classifyCollectionMetadata(w).jenis_karya) === COLLECTION_TYPES.JURNAL).length;
@@ -2993,7 +3552,10 @@ export default function AdminDashboard({
                         <button
                           key={tb.id}
                           type="button"
-                          onClick={() => setBiblioSubTab(tb.id)}
+                          onClick={() => {
+                            setSelectedDetailEntry(null);
+                            setBiblioSubTab(tb.id);
+                          }}
                           className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 cursor-pointer ${
                             isActive
                               ? `${tb.activeClass} shadow-xs`
@@ -3111,7 +3673,7 @@ export default function AdminDashboard({
                       <thead className="bg-[#f8fafc] text-slate-700 border-b font-bold uppercase text-[11px]">
                         <tr>
                           <th className="py-2.5 px-3 w-10 text-center">HAPUS</th>
-                          <th className="py-2.5 px-3 w-16 text-center">SUNTING</th>
+                          <th className="py-2.5 px-3 w-28 text-center">AKSI</th>
                           <th className="py-2.5 px-3">JUDUL & KEPEMILIKAN</th>
                           <th className="py-2.5 px-3 w-36">ISBN/ISSN/DOI</th>
                           <th className="py-2.5 px-3 w-24 text-center">STOK / STATUS</th>
@@ -3141,13 +3703,17 @@ export default function AdminDashboard({
                                 <div className="inline-flex items-center justify-center gap-1">
                                   <button
                                     type="button"
+                                    title="Buka Halaman Buku"
+                                    onClick={() => openCollectionPage(book, 'daftar')}
+                                    className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded cursor-pointer transition-colors"
+                                  >
+                                    <BookOpen className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
                                     title="Sunting Bibliografi"
-                                    onClick={() => {
-                                      setEditingBook(book);
-                                      setBookFormData(book);
-                                      setIsBookFormOpen(true);
-                                    }}
-                                    className="p-1 hover:bg-slate-200 rounded cursor-pointer"
+                                    onClick={() => openEditBookForm(book)}
+                                    className="p-1.5 hover:bg-slate-200 text-slate-600 rounded cursor-pointer transition-colors"
                                   >
                                     <Edit2 className="w-3.5 h-3.5" />
                                   </button>
@@ -3155,7 +3721,7 @@ export default function AdminDashboard({
                                     type="button"
                                     title="Hapus Buku"
                                     onClick={() => handleDeleteSingleBook(book)}
-                                    className="p-1 hover:bg-red-100 text-red-600 rounded cursor-pointer"
+                                    className="p-1.5 hover:bg-red-100 text-red-600 rounded cursor-pointer transition-colors"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -3163,15 +3729,23 @@ export default function AdminDashboard({
                               </td>
                               <td className="py-3 px-3">
                                 <div className="flex items-start gap-3">
-                                  {safeCover ? (
-                                    <img src={safeCover} alt="" className="w-10 h-14 object-cover rounded border border-slate-200 shrink-0" />
-                                  ) : (
-                                    <div className="w-10 h-14 rounded border border-slate-200 bg-slate-100 text-slate-400 flex items-center justify-center shrink-0">
-                                      <BookOpen className="w-4 h-4" />
-                                    </div>
-                                  )}
+                                  <button
+                                    type="button"
+                                    title="Buka Halaman Buku"
+                                    onClick={() => openCollectionPage(book, 'daftar')}
+                                    className="shrink-0 cursor-pointer rounded focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                                  >
+                                    <SafeCoverThumb src={safeCover} alt={book.judul} />
+                                  </button>
                                   <div className="min-w-0">
-                                    <h4 className="font-semibold text-slate-900 leading-snug">{book.judul}</h4>
+                                    <button
+                                      type="button"
+                                      title="Klik untuk masuk ke halaman buku"
+                                      onClick={() => openCollectionPage(book, 'daftar')}
+                                      className="text-left font-semibold text-slate-900 hover:text-[#047857] hover:underline leading-snug cursor-pointer transition-colors"
+                                    >
+                                      {book.judul}
+                                    </button>
                                     <p className="text-[11px] text-slate-500 italic mt-0.5">{book.penulis}</p>
                                     <div className="flex flex-wrap items-center gap-1 mt-1">
                                       <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
@@ -3188,7 +3762,8 @@ export default function AdminDashboard({
                                       }`}>
                                         {book.is_uim_owned ? 'Milik UIM' : `Ref: ${book.owner_institution || 'Eksternal'}`}
                                       </span>
-                                      {book.isPromoted && <span className="px-1.5 py-0.5 bg-[#06b6d4] text-white text-[10px] font-bold rounded">Beranda</span>}
+                                      {(book.promosikan_beranda === 'promosikan' || book.isPromoted) && <span className="px-1.5 py-0.5 bg-[#06b6d4] text-white text-[10px] font-bold rounded">Beranda</span>}
+                                      {(book.sembunyikan_opac === 'sembunyikan' || book.isHiddenInOpac) && <span className="px-1.5 py-0.5 bg-slate-700 text-white text-[10px] font-bold rounded">Tersembunyi OPAC</span>}
                                     </div>
                                   </div>
                                 </div>
@@ -3332,7 +3907,14 @@ export default function AdminDashboard({
                               return (
                                 <tr key={item.id} className="hover:bg-sky-50/40 transition-colors">
                                   <td className="py-3 px-3 max-w-md">
-                                    <h4 className="font-semibold text-slate-900 leading-snug">{item.judul}</h4>
+                                    <button
+                                      type="button"
+                                      title={`Buka Halaman ${COLLECTION_TYPE_LABELS[pageMeta.type] || 'Koleksi'}`}
+                                      onClick={() => openCollectionPage(item, biblioSubTab)}
+                                      className="text-left font-semibold text-slate-900 hover:text-[#047857] hover:underline leading-snug cursor-pointer transition-colors"
+                                    >
+                                      {item.judul}
+                                    </button>
                                     <p className="text-[11px] text-slate-500 italic mt-0.5">{item.penulis || item.penulis_utama}</p>
                                     <div className="flex flex-wrap items-center gap-1 mt-1">
                                       <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${item.is_uim_owned ? 'bg-emerald-100 text-emerald-800' : 'bg-sky-100 text-sky-800'}`}>
@@ -3366,6 +3948,22 @@ export default function AdminDashboard({
                                     </span>
                                   </td>
                                   <td className="py-3 px-3 text-right space-x-1 whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      title={`Buka Halaman ${COLLECTION_TYPE_LABELS[pageMeta.type] || 'Koleksi'}`}
+                                      onClick={() => openCollectionPage(item, biblioSubTab)}
+                                      className="inline-flex items-center p-1.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 cursor-pointer"
+                                    >
+                                      <BookOpen className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Sunting Metadata Koleksi"
+                                      onClick={() => openEditBookForm(item)}
+                                      className="inline-flex items-center p-1.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </button>
                                     {linkUrl && (
                                       <a
                                         href={linkUrl}
@@ -3434,10 +4032,19 @@ export default function AdminDashboard({
                     <tbody className="divide-y">
                       {uimPhysicalBooks.length > 0 ? uimPhysicalBooks.map((b, i) => (
                         <tr key={b.id}>
-                          <td className="p-3 font-mono font-bold text-[#0284c7]">UIM-B{1000 + i}</td>
-                          <td className="p-3 font-semibold text-slate-800">{b.judul}</td>
-                          <td className="p-3 font-mono">{b.no_panggil || `DDC ${b.kategori?.match(/\d+/)?.[0] || '000'} c.${b.total_eksemplar}`}</td>
-                          <td className="p-3">{b.lokasi || 'Lantai 1 - Rak Utama UIM'}</td>
+                          <td className="p-3 font-mono font-bold text-[#0284c7]">{b.kode_eksemplar || `UIM-B${1000 + i}`}</td>
+                          <td className="p-3 font-semibold text-slate-800">
+                            <button
+                              type="button"
+                              title="Buka Halaman Buku"
+                              onClick={() => openCollectionPage(b, 'eksemplar')}
+                              className="text-left hover:text-[#047857] hover:underline cursor-pointer"
+                            >
+                              {b.judul}
+                            </button>
+                          </td>
+                          <td className="p-3 font-mono">{b.nomor_panggil || b.no_panggil || b.klasifikasi || `DDC ${b.kategori?.match(/\d+/)?.[0] || '000'} c.${b.total_eksemplar}`}</td>
+                          <td className="p-3">{b.lokasi || 'Umum'}{b.lokasi_rak ? ` • Rak ${b.lokasi_rak}` : ''}</td>
                           <td className="p-3">
                             <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${b.available_copies > 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'}`}>
                               {b.available_copies > 0 ? `Tersedia (${b.available_copies}/${b.total_eksemplar})` : `Dipinjam Habis (0/${b.total_eksemplar})`}
@@ -3698,11 +4305,12 @@ export default function AdminDashboard({
 
                     <div className="flex items-center gap-2">
                       <button
-                        onClick={handleSimulateIngestion}
+                        type="button"
+                        onClick={handleOcrClick}
                         className="px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg transition-all active:scale-95 cursor-pointer flex items-center gap-1.5"
                       >
                         <ScanLine className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>+ Contoh OCR</span>
+                        <span>Pindai OCR</span>
                       </button>
                     </div>
                   </div>
@@ -3760,9 +4368,14 @@ export default function AdminDashboard({
                                   </div>
                                 </td>
                                 <td className="p-3 max-w-xs">
-                                  <div className="font-semibold text-slate-900 text-xs">
+                                  <button
+                                    type="button"
+                                    title="Buka Halaman Koleksi"
+                                    onClick={() => openCollectionPage(normalizeCollectionRecord(item.metadata || {}), 'staging')}
+                                    className="text-left font-semibold text-slate-900 hover:text-[#047857] hover:underline text-xs cursor-pointer"
+                                  >
                                     {item.metadata?.judul || 'Tanpa Judul'}
-                                  </div>
+                                  </button>
                                   <div className="text-[11px] text-slate-500 mt-0.5">
                                     {item.metadata?.penulis || '-'}
                                   </div>
@@ -3796,6 +4409,15 @@ export default function AdminDashboard({
                                 </td>
                                 <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
                                   <button
+                                    type="button"
+                                    title="Buka Halaman Koleksi"
+                                    onClick={() => openCollectionPage(normalizeCollectionRecord(item.metadata || {}), 'staging')}
+                                    className="px-2.5 py-1 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-medium rounded-lg text-xs inline-flex items-center gap-1 transition-all active:scale-95 cursor-pointer"
+                                  >
+                                    <BookOpen className="w-3.5 h-3.5" />
+                                    <span>Buka</span>
+                                  </button>
+                                  <button
                                     onClick={() => handleApproveStaging(item)}
                                     className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg text-xs inline-flex items-center gap-1 shadow-2xs transition-all active:scale-95 cursor-pointer"
                                   >
@@ -3819,6 +4441,8 @@ export default function AdminDashboard({
                     </div>
                   )}
                 </div>
+              )}
+              </>
               )}
             </div>
           )}
@@ -6531,202 +7155,6 @@ export default function AdminDashboard({
         </div>
       )}
 
-      {/* ================= MODAL TAMBAH / SUNTING BIBLIOGRAFI ================= */}
-      {isBookFormOpen && (() => {
-        const previewType =
-          bookFormData.jenis_karya && bookFormData.jenis_karya !== 'auto'
-            ? {
-                jenis_karya: bookFormData.jenis_karya,
-                classification_reason: 'Dipilih manual oleh Admin'
-              }
-            : classifyCollectionMetadata({
-                ...bookFormData,
-                source: bookFormData.is_uim_owned !== false ? 'Input Manual Admin UIM' : 'Referensi Eksternal'
-              });
-
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/60 backdrop-blur-xs animate-fadeIn">
-            <div className="bg-white rounded-xl w-full max-w-2xl shadow-2xl overflow-hidden border border-slate-300 max-h-[92vh] flex flex-col">
-              <div className="bg-[#0284c7] text-white p-4 flex items-center justify-between">
-                <h3 className="font-bold text-sm sm:text-base flex items-center gap-2">
-                  <BookOpen className="w-5 h-5" />
-                  <span>{editingBook ? 'Sunting Bibliografi Koleksi' : 'Tambah Bibliografi Koleksi Baru'}</span>
-                </h3>
-                <button type="button" onClick={() => setIsBookFormOpen(false)}><X className="w-5 h-5" /></button>
-              </div>
-              <form onSubmit={handleBookFormSubmit} className="p-5 overflow-y-auto space-y-3.5 text-xs text-slate-700">
-                <MetadataLookupPanel
-                  accentColor="sky"
-                  isbnValue={bookFormData.isbn || ''}
-                  doiValue={bookFormData.doi || ''}
-                  judulValue={bookFormData.judul || ''}
-                  onApplyMetadata={(candidate) => {
-                    setBookFormData((prev) => ({
-                      ...prev,
-                      judul: candidate.judul && candidate.judul !== 'Tanpa Judul' ? candidate.judul : prev.judul,
-                      penulis: candidate.penulis && candidate.penulis !== 'Anonim' ? candidate.penulis : prev.penulis,
-                      kategori: candidate.kategori && candidate.kategori !== 'Umum' ? candidate.kategori : prev.kategori,
-                      isbn: candidate.isbn || prev.isbn || '',
-                      doi: candidate.doi || prev.doi || '',
-                      penerbit: candidate.penerbit || prev.penerbit || '',
-                      tahun_terbit: candidate.tahun_terbit || candidate.tahun || prev.tahun_terbit || new Date().getFullYear(),
-                      sinopsis: candidate.sinopsis || candidate.abstrak_id || prev.sinopsis || '',
-                      cover_url: sanitizeCoverUrl(candidate.cover_url) || prev.cover_url || '',
-                      file_url: candidate.pdf_url || candidate.source_url || prev.file_url || '',
-                      jenis_karya:
-                        !editingBook && candidate.jenis_karya && candidate.jenis_karya !== COLLECTION_TYPES.PERLU_VERIFIKASI
-                          ? candidate.jenis_karya
-                          : prev.jenis_karya || 'auto'
-                    }));
-                  }}
-                />
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Jenis Koleksi</label>
-                    <select
-                      value={bookFormData.jenis_karya || 'auto'}
-                      onChange={(e) => setBookFormData({ ...bookFormData, jenis_karya: e.target.value })}
-                      className="w-full px-3 py-2 bg-white border rounded-lg"
-                    >
-                      <option value="auto">Otomatis (Deteksi Metadata)</option>
-                      <option value="buku">Buku Teks</option>
-                      <option value="jurnal">Jurnal Ilmiah</option>
-                      <option value="artikel">Artikel & Prosiding</option>
-                      <option value="skripsi">Repository Skripsi</option>
-                    </select>
-                  </div>
-                  <div className="flex flex-col justify-center">
-                    <span className="text-[10px] font-bold uppercase text-slate-500">Klasifikasi Terdeteksi</span>
-                    <div className="mt-1">
-                      <span className={`inline-block px-2.5 py-1 rounded font-bold text-[11px] ${
-                        previewType.jenis_karya === 'perlu_verifikasi'
-                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                          : 'bg-sky-100 text-sky-900 border border-sky-200'
-                      }`}>
-                        {COLLECTION_TYPE_LABELS[previewType.jenis_karya] || 'Perlu Verifikasi'}
-                      </span>
-                    </div>
-                    <span className="text-[10px] text-slate-500 mt-1 line-clamp-1" title={previewType.classification_reason}>
-                      {previewType.classification_reason}
-                    </span>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">Judul Koleksi <span className="text-red-500">*</span></label>
-                  <input type="text" required value={bookFormData.judul || ''} onChange={(e) => setBookFormData({ ...bookFormData, judul: e.target.value })} className="w-full px-3 py-2 border rounded" placeholder="Judul koleksi lengkap..." />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Nama Pengarang <span className="text-red-500">*</span></label>
-                    <input type="text" required value={bookFormData.penulis || ''} onChange={(e) => setBookFormData({ ...bookFormData, penulis: e.target.value })} className="w-full px-3 py-2 border rounded" placeholder="Nama pengarang..." />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Klasifikasi / Subjek</label>
-                    <select value={bookFormData.kategori || 'Ilmu-ilmu Sosial'} onChange={(e) => setBookFormData({ ...bookFormData, kategori: e.target.value })} className="w-full px-3 py-2 border rounded">
-                      <option value="Ilmu-ilmu Sosial">Ilmu-ilmu Sosial</option>
-                      <option value="Ilmu Agama Islam">Ilmu Agama Islam</option>
-                      <option value="Teknologi Informasi">Teknologi Informasi</option>
-                      <option value="Ekonomi Islam">Ekonomi Islam</option>
-                      <option value="Kesusastraan">Kesusastraan</option>
-                      <option value="Ilmu-ilmu Terapan">Ilmu-ilmu Terapan</option>
-                      <option value="Kesenian, Hiburan, dan Olahraga">Kesenian, Hiburan, dan Olahraga</option>
-                      <option value="Studi Islam">Studi Islam</option>
-                      <option value="Umum">Umum</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">ISBN / ISSN</label>
-                    <input type="text" value={bookFormData.isbn || ''} onChange={(e) => setBookFormData({ ...bookFormData, isbn: e.target.value })} className="w-full px-3 py-2 border rounded font-mono" placeholder="Contoh: 978602..." />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">DOI (Opsional)</label>
-                    <input type="text" value={bookFormData.doi || ''} onChange={(e) => setBookFormData({ ...bookFormData, doi: e.target.value })} className="w-full px-3 py-2 border rounded font-mono" placeholder="10.xxxx/..." />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Tahun Terbit</label>
-                    <input type="number" value={bookFormData.tahun_terbit || bookFormData.tahun || new Date().getFullYear()} onChange={(e) => setBookFormData({ ...bookFormData, tahun_terbit: e.target.value })} className="w-full px-3 py-2 border rounded font-mono" />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Jumlah Eksemplar</label>
-                    <input type="number" min={0} disabled={bookFormData.is_uim_owned === false} value={bookFormData.is_uim_owned === false ? 0 : (bookFormData.salin ?? 1)} onChange={(e) => setBookFormData({ ...bookFormData, salin: e.target.value })} className="w-full px-3 py-2 border rounded disabled:bg-slate-100" />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Penerbit</label>
-                    <input type="text" value={bookFormData.penerbit || ''} onChange={(e) => setBookFormData({ ...bookFormData, penerbit: e.target.value })} className="w-full px-3 py-2 border rounded" placeholder="UIM Press Pamekasan" />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-800 mb-1">Lokasi Rak / Nomor Panggil</label>
-                    <input type="text" value={bookFormData.lokasi_rak || ''} onChange={(e) => setBookFormData({ ...bookFormData, lokasi_rak: e.target.value })} className="w-full px-3 py-2 border rounded" placeholder="Rak 101 - FAI" />
-                  </div>
-                </div>
-
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 font-bold text-slate-800 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={bookFormData.is_uim_owned !== false}
-                        onChange={(e) => setBookFormData({ ...bookFormData, is_uim_owned: e.target.checked })}
-                      />
-                      <span>Inventaris Resmi Perpustakaan UIM (Bisa Dipinjam Fisik)</span>
-                    </label>
-                    <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(bookFormData.download_allowed)}
-                        onChange={(e) => setBookFormData({ ...bookFormData, download_allowed: e.target.checked })}
-                      />
-                      <span>Izinkan Download File</span>
-                    </label>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">Institusi Pemilik</label>
-                      <input type="text" value={bookFormData.universitas || ''} onChange={(e) => setBookFormData({ ...bookFormData, universitas: e.target.value })} className="w-full px-3 py-1.5 bg-white border rounded" placeholder="Universitas Islam Madura" />
-                    </div>
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">Tautan File / Sumber Digital (Opsional)</label>
-                      <input type="url" value={bookFormData.file_url || ''} onChange={(e) => setBookFormData({ ...bookFormData, file_url: e.target.value })} className="w-full px-3 py-1.5 bg-white border rounded font-mono" placeholder="https://..." />
-                    </div>
-                  </div>
-                </div>
-
-                <CoverUploadField
-                  coverUrl={bookFormData.cover_url || ''}
-                  onChangeCover={(val) => setBookFormData({ ...bookFormData, cover_url: val })}
-                  judul={bookFormData.judul || ''}
-                />
-
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">Sinopsis / Deskripsi Koleksi</label>
-                  <textarea rows={3} value={bookFormData.sinopsis || ''} onChange={(e) => setBookFormData({ ...bookFormData, sinopsis: e.target.value })} className="w-full px-3 py-2 border rounded" placeholder="Ringkasan atau deskripsi isi koleksi..." />
-                </div>
-
-                <div className="pt-1 flex items-center gap-2">
-                  <input type="checkbox" id="promote-check" checked={Boolean(bookFormData.isPromoted)} onChange={(e) => setBookFormData({ ...bookFormData, isPromoted: e.target.checked })} />
-                  <label htmlFor="promote-check" className="font-semibold cursor-pointer">Promosikan ke Beranda OPAC Publik</label>
-                </div>
-                <div className="pt-4 border-t flex justify-end gap-2">
-                  <button type="button" onClick={() => setIsBookFormOpen(false)} className="px-4 py-2 bg-slate-200 rounded font-bold">Batal</button>
-                  <button type="submit" className="px-5 py-2 bg-[#0284c7] text-white rounded font-bold hover:bg-[#0369a1]">Simpan</button>
-                </div>
-              </form>
-            </div>
-          </div>
-        );
-      })()}
-
-
-
       {/* ================= MODAL CATAT PEMINJAMAN ================= */}
       {isLoanFormOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/60 backdrop-blur-xs animate-fadeIn">
@@ -7212,38 +7640,44 @@ export default function AdminDashboard({
           </div>
         </div>
       )}
-      {/* ================= MODAL SAMBUNGAN SISTEM PEMINDAI OCR (KOLABORASI) ================= */}
+      {/* ================= MODAL SAMBUNGAN SISTEM PEMINDAI OCR (KOLABORASI & PENEMPATAN OTOMATIS) ================= */}
       {isOcrModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-fadeIn">
-          <div className="bg-white rounded-2xl w-full max-w-sm shadow-2xl border border-slate-100 overflow-hidden flex flex-col animate-scaleUp">
-            {/* Header Bersih & Modern */}
-            <div className="px-5 py-4 flex items-center justify-between border-b border-slate-100">
+          <div className="bg-white rounded-2xl w-full max-w-lg shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[90vh] animate-scaleUp">
+            {/* Header */}
+            <div className="px-5 py-4 flex items-center justify-between border-b border-slate-100 shrink-0">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
                   <ScanLine className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-800 text-sm">Pemindai OCR</h3>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">Pemindai OCR & Penempatan Koleksi</h3>
+                  <p className="text-[10px] text-slate-500">Buku → Buku Teks • Jurnal → Jurnal Ilmiah • Artikel → Artikel • Skripsi → Repository</p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setIsOcrModalOpen(false)}
+                onClick={() => {
+                  setIsOcrModalOpen(false);
+                  resetOcrPreviewState();
+                }}
                 className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Konten Minimalis */}
-            <div className="p-5 space-y-4 text-xs text-slate-700">
-              {/* Tab Segmented Minimalis */}
-              <div className="flex p-1 bg-slate-100 rounded-xl gap-1">
+            {/* Konten */}
+            <div className="p-5 overflow-y-auto space-y-3.5 text-xs text-slate-700">
+              {/* Tab Segmented 2 Fitur: Kabel Data (USB) & API Terhubung */}
+              <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl gap-1">
                 <button
                   type="button"
                   onClick={() => {
                     setOcrConnectionMode('cable');
-                    setOcrStatus({ state: 'idle', message: '', data: null });
+                    setOcrStatus((prev) => (prev.state === 'error' ? { state: 'idle', message: '', data: null } : prev));
                   }}
-                  className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                     ocrConnectionMode === 'cable'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
@@ -7256,9 +7690,9 @@ export default function AdminDashboard({
                   type="button"
                   onClick={() => {
                     setOcrConnectionMode('api');
-                    setOcrStatus({ state: 'idle', message: '', data: null });
+                    setOcrStatus((prev) => (prev.state === 'error' ? { state: 'idle', message: '', data: null } : prev));
                   }}
-                  className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                     ocrConnectionMode === 'api'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
@@ -7269,10 +7703,10 @@ export default function AdminDashboard({
                 </button>
               </div>
 
-              {/* Mode Kabel Data */}
-              {ocrConnectionMode === 'cable' ? (
-                <div className="space-y-3 pt-1">
-                  <div className="flex items-center justify-between text-xs py-1">
+              {/* Mode 1: Kabel Data (USB Serial/WebUSB + Scanner Barcode/File USB) */}
+              {ocrConnectionMode === 'cable' && (
+                <div className="space-y-3 pt-0.5">
+                  <div className="flex items-center justify-between text-xs py-0.5">
                     <div className="flex items-center gap-1.5">
                       <span className={`w-2 h-2 rounded-full ${
                         ocrStatus.state === 'success' ? 'bg-emerald-500' :
@@ -7280,19 +7714,11 @@ export default function AdminDashboard({
                         ocrStatus.state === 'error' ? 'bg-rose-500' : 'bg-slate-300'
                       }`} />
                       <span className="text-[11px] font-medium text-slate-600">
-                        {ocrStatus.state === 'success' ? 'Perangkat Terhubung' :
-                         ocrStatus.state === 'connecting' ? 'Mencari Perangkat USB...' :
-                         ocrStatus.state === 'error' ? 'Perangkat Belum Terhubung' : 'Status: Menunggu Sambungan'}
+                        {ocrStatus.state === 'success' ? 'Data Scanner Diterima' :
+                         ocrStatus.state === 'connecting' ? 'Membaca Port USB Serial...' :
+                         ocrStatus.state === 'error' ? 'Perangkat Belum Terhubung' : 'Status: Siap Hubungkan Kabel Data USB'}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleTriggerSimulatedOcr}
-                      className="text-[11px] text-slate-400 hover:text-sky-600 underline cursor-pointer"
-                      title="Uji coba data simulasi jika belum ada scanner fisik"
-                    >
-                      Uji Coba Demo
-                    </button>
                   </div>
 
                   <button
@@ -7306,26 +7732,14 @@ export default function AdminDashboard({
                     }`}
                   >
                     <ScanLine className={`w-4 h-4 ${ocrStatus.state === 'connecting' ? 'animate-spin' : ''}`} />
-                    <span>{ocrStatus.state === 'connecting' ? 'Mencari Port USB...' : 'Scan via Kabel Data'}</span>
+                    <span>{ocrStatus.state === 'connecting' ? 'Membaca Port USB...' : 'Hubungkan & Scan via Kabel Data (USB)'}</span>
                   </button>
                 </div>
-              ) : (
-                /* Mode API */
-                <div className="space-y-3 pt-1">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-slate-600">Endpoint API Aplikasi OCR Rekan Tim</label>
-                    <input
-                      type="text"
-                      value={ocrApiEndpoint}
-                      onChange={(e) => setOcrApiEndpoint(e.target.value)}
-                      placeholder="http://192.168.x.x:5000/api/ocr atau https://.../api/ocr"
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                    />
-                    <p className="text-[10px] text-slate-400">
-                      Jika beda laptop dalam 1 Wi-Fi, ganti <code className="font-mono text-slate-600">localhost</code> dengan IP laptop rekan (contoh: <code className="font-mono text-slate-600">http://192.168.1.15:5000/api/ocr</code>).
-                    </p>
-                  </div>
+              )}
 
+              {/* Mode 2: API Terhubung (Mengambil Data GET dari API Sistem OCR Teman) */}
+              {ocrConnectionMode === 'api' && (
+                <div className="space-y-3 pt-0.5">
                   <div className="flex items-center justify-between text-xs py-0.5">
                     <div className="flex items-center gap-1.5">
                       <span className={`w-2 h-2 rounded-full ${
@@ -7336,84 +7750,236 @@ export default function AdminDashboard({
                       <span className="text-[11px] font-medium text-slate-600">
                         {ocrStatus.state === 'success' ? 'API Terhubung' :
                          ocrStatus.state === 'connecting' ? 'Menghubungi Endpoint...' :
-                         ocrStatus.state === 'error' ? 'API Belum Aktif' : 'Status: Menunggu Panggilan'}
+                         ocrStatus.state === 'error' ? 'API Belum Terhubung' : 'Status: Siap Hubungkan API OCR Teman'}
                       </span>
                     </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-700">
+                      URL Endpoint API OCR Teman (GET)
+                    </label>
+                    <input
+                      type="url"
+                      value={ocrApiEndpoint}
+                      onChange={(e) => setOcrApiEndpoint(e.target.value)}
+                      placeholder="http://192.168.1.15:5000/api/ocr"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    <p className="text-[10px] text-slate-500">
+                      Jika API dijalankan di laptop teman dalam 1 Wi-Fi/LAN, ganti <code className="font-mono text-slate-700">localhost</code> dengan IP laptop teman.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <button
                       type="button"
-                      onClick={handleTriggerSimulatedOcr}
-                      className="text-[11px] text-slate-400 hover:text-emerald-600 underline cursor-pointer"
-                      title="Uji coba data simulasi jika server API belum jalan"
+                      disabled={ocrStatus.state === 'connecting' || isSavingOcrData}
+                      onClick={() => handleTriggerApiOcr({ autoSave: true })}
+                      className={`flex-1 py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-all cursor-pointer ${
+                        ocrStatus.state === 'connecting' || isSavingOcrData
+                          ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white active:scale-[0.98]'
+                      }`}
                     >
-                      Uji Coba Demo
+                      <Cpu className={`w-4 h-4 ${ocrStatus.state === 'connecting' ? 'animate-spin' : ''}`} />
+                      <span>{ocrStatus.state === 'connecting' ? 'Mengambil...' : 'Ambil & Simpan API'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={ocrStatus.state === 'connecting' || isSavingOcrData}
+                      onClick={() => handleTriggerApiOcr({ autoSave: false })}
+                      className="py-2.5 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 transition-all cursor-pointer"
+                    >
+                      <Eye className="w-4 h-4" />
+                      <span>Pratinjau Saja</span>
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={ocrStatus.state === 'connecting'}
-                    onClick={handleTriggerApiOcr}
-                    className={`w-full py-2.5 px-4 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 shadow-xs transition-all cursor-pointer ${
-                      ocrStatus.state === 'connecting'
-                        ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white active:scale-[0.98]'
-                    }`}
-                  >
-                    <Cpu className={`w-4 h-4 ${ocrStatus.state === 'connecting' ? 'animate-spin' : ''}`} />
-                    <span>{ocrStatus.state === 'connecting' ? 'Menghubungkan...' : 'Ambil Data via API'}</span>
-                  </button>
-                </div>
-              )}
+                  {/* Info Format JSON API yang Ringkas & Dapat Dibuka-Tutup */}
+                  <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsOcrApiSpecOpen((prev) => !prev)}
+                        className="text-[11px] font-semibold text-slate-700 hover:text-slate-900 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isOcrApiSpecOpen ? 'rotate-180' : ''}`} />
+                        <span>Format Respon JSON API Teman</span>
+                      </button>
+                      <div className="flex items-center gap-2">
+                        {ocrCopiedHint && (
+                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
+                            Disalin!
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleCopyOcrSnippet(OCR_API_SAMPLE_JSON, 'Contoh JSON')}
+                          className="text-[10px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          Salin Contoh JSON
+                        </button>
+                      </div>
+                    </div>
 
-              {/* Tampilan Error jika belum terhubung */}
-              {ocrStatus.state === 'error' && (
-                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs space-y-1 animate-fadeIn">
-                  <div className="font-semibold flex items-center gap-1.5 text-rose-900">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                    <span>Belum Terhubung</span>
+                    <div className="flex flex-wrap gap-1.5 text-[10px] text-slate-600">
+                      <span className="px-2 py-0.5 bg-white border border-slate-200 rounded-md">buku / ISBN → Buku Teks</span>
+                      <span className="px-2 py-0.5 bg-white border border-slate-200 rounded-md">jurnal / ISSN → Jurnal</span>
+                      <span className="px-2 py-0.5 bg-white border border-slate-200 rounded-md">artikel → Prosiding</span>
+                      <span className="px-2 py-0.5 bg-white border border-slate-200 rounded-md">skripsi → Repository</span>
+                    </div>
+
+                    {isOcrApiSpecOpen && (
+                      <pre className="p-2.5 bg-slate-900 text-emerald-200 rounded-lg text-[10px] font-mono whitespace-pre-wrap break-words leading-relaxed">{OCR_API_SAMPLE_JSON}</pre>
+                    )}
                   </div>
-                  <p className="text-[11px] text-rose-700 leading-relaxed">{ocrStatus.message}</p>
                 </div>
               )}
 
-              {/* Hasil Metadata (Hanya muncul jika benar-benar berhasil terhubung / scan) */}
-              {ocrStatus.state === 'success' && ocrStatus.data && (
-                <div className="p-3 bg-slate-50 border border-slate-200/70 rounded-xl space-y-2 animate-fadeIn">
+              {/* Pesan Status / Error */}
+              {ocrStatus.message && (
+                <div
+                  className={`p-3 rounded-xl border text-[11px] leading-relaxed animate-fadeIn ${
+                    ocrStatus.state === 'error'
+                      ? 'bg-rose-50 border-rose-200 text-rose-800'
+                      : ocrStatus.state === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-sky-50 border-sky-200 text-sky-900'
+                  }`}
+                >
+                  {ocrStatus.message}
+                </div>
+              )}
+
+              {/* Ringkasan Pembersihan Otomatis jika ada data OCR tidak valid/duplikat */}
+              {ocrPreviewBatch.removedReport.length > 0 && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl space-y-1">
+                  <div className="font-bold text-[11px] text-amber-900">
+                    Pembersihan Otomatis: {ocrPreviewBatch.removedReport.length} entri disaring/dihapus
+                  </div>
+                  <div className="max-h-20 overflow-y-auto space-y-1">
+                    {ocrPreviewBatch.removedReport.map((rem, idx) => (
+                      <div key={`ocr-rem-${idx}`} className="text-[10px] text-amber-800 flex justify-between gap-2">
+                        <span className="font-semibold truncate">{rem.judul}</span>
+                        <span className="shrink-0">{rem.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Pratinjau Hasil Validasi & Pengarah Halaman Koleksi */}
+              {ocrPreviewBatch.items.length > 0 && (
+                <div className="space-y-2.5 pt-1 animate-fadeIn">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-900 text-xs line-clamp-1">{ocrStatus.data.judul}</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold shrink-0">Tersambung</span>
+                    <span className="text-[11px] font-bold text-slate-700">
+                      Pratinjau Penempatan ({ocrPreviewBatch.items.length} Koleksi Siap Simpan)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetOcrPreviewState}
+                      className="text-[10px] text-slate-500 hover:text-rose-600 cursor-pointer"
+                    >
+                      Kosongkan
+                    </button>
                   </div>
-                  <p className="text-slate-600 text-[11px]">{ocrStatus.data.penulis} {ocrStatus.data.isbn ? `• ${ocrStatus.data.isbn}` : ''}</p>
-                  <div className="flex items-center gap-2 pt-1">
+
+                  <div className="max-h-52 overflow-y-auto space-y-2 pr-0.5">
+                    {ocrPreviewBatch.items.map((item, idx) => (
+                      <div key={item.id || idx} className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-900 text-xs line-clamp-1">{item.judul}</div>
+                            <div className="text-[11px] text-slate-600 truncate">
+                              {item.penulis || 'Anonim'}
+                              {(item.isbn || item.issn || item.doi) ? ` • ${item.isbn || item.issn || item.doi}` : ''}
+                              {item.tahun_terbit ? ` • ${item.tahun_terbit}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOcrPreviewBatch((prev) => ({
+                                ...prev,
+                                items: prev.items.filter((_, i) => i !== idx)
+                              }))
+                            }
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                            title="Hapus dari daftar simpan"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            item.is_uim_owned ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
+                          }`}>
+                            {item.is_uim_owned ? 'Milik UIM' : 'Eksternal'}
+                          </span>
+
+                          <select
+                            value={item.jenis_karya}
+                            onChange={(e) => {
+                              const nextType = e.target.value;
+                              setOcrPreviewBatch((prev) => ({
+                                ...prev,
+                                items: prev.items.map((row, i) =>
+                                  i === idx ? { ...row, jenis_karya: nextType, manual_override: true } : row
+                                )
+                              }));
+                            }}
+                            className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-[10px] font-bold text-slate-700"
+                          >
+                            <option value={COLLECTION_TYPES.BUKU}>Ke Halaman: Buku Teks</option>
+                            <option value={COLLECTION_TYPES.JURNAL}>Ke Halaman: Jurnal Ilmiah</option>
+                            <option value={COLLECTION_TYPES.ARTIKEL}>Ke Halaman: Artikel & Prosiding</option>
+                            <option value={COLLECTION_TYPES.SKRIPSI}>Ke Halaman: Repository Skripsi</option>
+                            <option value={COLLECTION_TYPES.PERLU_VERIFIKASI}>Ke Halaman: Kurasi Data</option>
+                          </select>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Aksi Simpan ke Database & Halaman Penempatan */}
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => {
-                        setIsOcrModalOpen(false);
-                        setBiblioSubTab('staging');
-                      }}
-                      className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg text-xs transition-all cursor-pointer"
+                      disabled={isSavingOcrData}
+                      onClick={handleSaveOcrAutoSplit}
+                      className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold rounded-xl text-xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
                     >
-                      Ke Staging
+                      <CheckCircle className="w-4 h-4" />
+                      <span>{isSavingOcrData ? 'Menyimpan...' : `Simpan & Tempatkan (${ocrPreviewBatch.items.length})`}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setBookFormData({
-                          ...bookFormData,
-                          judul: ocrStatus.data.judul,
-                          penulis: ocrStatus.data.penulis,
-                          isbn: ocrStatus.data.isbn || '',
-                          kategori: ocrStatus.data.kategori || 'Umum',
-                          sinopsis: ocrStatus.data.sinopsis || '',
-                          cover_url: ocrStatus.data.cover_url || ''
-                        });
-                        setIsOcrModalOpen(false);
-                        setIsBookFormOpen(true);
-                      }}
-                      className="flex-1 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold rounded-lg text-xs transition-all cursor-pointer"
+                      disabled={isSavingOcrData}
+                      onClick={handleSaveOcrToStaging}
+                      className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-xs transition-all cursor-pointer"
                     >
-                      Form Input
+                      Ke Kurasi Data
                     </button>
+                    {ocrPreviewBatch.items.length === 1 && (
+                      <button
+                        type="button"
+                        disabled={isSavingOcrData}
+                        onClick={() => {
+                          setBookFormData(mapRecordToBookFormData(ocrPreviewBatch.items[0], DEFAULT_BOOK_FORM_DATA));
+                          setEditingBook(null);
+                          setIsOcrModalOpen(false);
+                          setActiveNavTab('Bibliografi');
+                          setSelectedDetailEntry(null);
+                          setIsBookFormOpen(true);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="py-2.5 px-3 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-semibold rounded-xl text-xs transition-all cursor-pointer"
+                      >
+                        Form Input
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -7621,7 +8187,7 @@ export default function AdminDashboard({
                           <div className="min-w-0 flex-1">
                             <h4 className="font-semibold text-slate-800 text-[11px] line-clamp-1">{item.judul}</h4>
                             <p className="text-[10px] text-slate-400 line-clamp-1">
-                              {item.penulis} • <span className="font-mono text-emerald-700 font-bold">{item.tahun}</span> • {item.owner_institution || 'Eksternal'}
+                              {item.penulis} • <span className="font-mono text-emerald-700 font-bold">{item.tahun}</span> • {item.lokasi || 'Umum'} • {item.tipe_koleksi || 'Umum'}
                             </p>
                           </div>
                           <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${typeBadgeClass}`}>

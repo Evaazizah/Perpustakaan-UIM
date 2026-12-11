@@ -76,6 +76,12 @@ export async function ingestStagingData({ sumber = 'crawling', metadata, raw_jso
     source: metadata?.source || metadata?.source_name || (sumber === 'ocr' ? 'OCR Scanner UIM' : 'Web Crawling')
   });
 
+  const validation = validateCollectionRecord(normalizedMeta, metadata || {});
+  if (!validation.valid) {
+    throw new Error(`Data tidak valid dan ditolak otomatis: ${validation.reason}`);
+  }
+
+  const shouldSyncFirestore = Boolean(isFirebaseConfigured() && db && auth?.currentUser);
   const record = sanitizeForFirestore({
     id: stagingId,
     sumber, // 'crawling' | 'ocr' | 'external_api' | 'usulan_pemustaka'
@@ -84,7 +90,8 @@ export async function ingestStagingData({ sumber = 'crawling', metadata, raw_jso
     status: 'pending', // 'pending' | 'approved' | 'rejected'
     status_verifikasi: 'pending',
     catatan_kurasi: catatan || '',
-    created_at: now
+    created_at: now,
+    ...(shouldSyncFirestore ? {} : isFirebaseConfigured() ? { _pendingSync: true } : {})
   });
 
   const backendRes = await backendUpsertStagingBatch([record]);
@@ -95,7 +102,7 @@ export async function ingestStagingData({ sumber = 'crawling', metadata, raw_jso
 
   let firestoreSynced = false;
   let syncError = null;
-  if (isFirebaseConfigured() && db) {
+  if (shouldSyncFirestore) {
     try {
       await setDoc(doc(db, 'data_staging', stagingId), record);
       firestoreSynced = true;
@@ -340,7 +347,7 @@ export async function approveStagingItem(stagingId, curatedData) {
   await backendApproveStaging(stagingId, sanitizeForFirestore(merged), 'Disetujui pustakawan');
 
   let stagingSyncError = null;
-  if (isFirebaseConfigured() && db) {
+  if (isFirebaseConfigured() && db && auth?.currentUser) {
     try {
       await setDoc(
         doc(db, 'data_staging', stagingId),
@@ -384,7 +391,7 @@ export async function rejectStagingItem(stagingId, reason = '') {
   await backendRejectStaging(stagingId, reason);
 
   let stagingSyncError = null;
-  if (isFirebaseConfigured() && db) {
+  if (isFirebaseConfigured() && db && auth?.currentUser) {
     try {
       await updateDoc(
         doc(db, 'data_staging', stagingId),
